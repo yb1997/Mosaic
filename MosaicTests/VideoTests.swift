@@ -55,7 +55,10 @@ struct VideoFormatTests {
 }
 
 /// Makes a short H.264 test video: `seconds` long, `width`×`height`, `fps` frames a second.
-func makeTestVideo(at url: URL, seconds: Int = 2, fps: Int32 = 60, width: Int = 640, height: Int = 360) async throws {
+/// `repeating`: every how many frames one repeats the frame before, like 6
+/// for 25 frames a second saved as 30.
+func makeTestVideo(at url: URL, seconds: Int = 2, fps: Int32 = 60, width: Int = 640, height: Int = 360,
+                   repeating: Int? = nil) async throws {
     let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
     let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
         AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height,
@@ -69,6 +72,7 @@ func makeTestVideo(at url: URL, seconds: Int = 2, fps: Int32 = 60, width: Int = 
     writer.startSession(atSourceTime: .zero)
     for frame in 0..<(seconds * Int(fps)) {
         while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(2)) }
+        let step = frame - (repeating.map { (frame + 1) / $0 } ?? 0)
         var buffer: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
         let pixels = try #require(buffer)
@@ -78,9 +82,9 @@ func makeTestVideo(at url: URL, seconds: Int = 2, fps: Int32 = 60, width: Int = 
         for y in 0..<height {
             for x in 0..<width {
                 let offset = y * row + x * 4
-                base[offset] = UInt8((x + frame * 4) & 255)
-                base[offset + 1] = UInt8((y + frame * 2) & 255)
-                base[offset + 2] = UInt8(frame & 255)
+                base[offset] = UInt8((x + step * 4) & 255)
+                base[offset + 1] = UInt8((y + step * 2) & 255)
+                base[offset + 2] = UInt8(step & 255)
                 base[offset + 3] = 255
             }
         }

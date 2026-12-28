@@ -46,9 +46,81 @@ that led here follow below.
   wallpaper if it has none. Unused Mosaic assets are removed afterwards.
 - **Desktop:** the engine leaves those screens alone (no `setDesktopImageURL`,
   no lock swap) and Mosaic's window shows the desktop video or picture over
-  the aerial's still frame (`VideoScreen` shows pictures too).
+  the aerial's still frame (`VideoScreen` shows pictures too), unless "Pause on
+  Desktop After Unlock" applies (next section).
 - **Repair:** on launch and wake Mosaic re-reads which screens show its
   aerials and mends a catalog it left invalid.
+
+## Pause on Desktop After Unlock
+**Built (unreleased, after 1.7.0).** Pausing at unlock and carrying on at the
+next lock work on the built-in screen (macOS 27.3, 2026-12-28), and the
+slowdown looks smooth there; see TODO.md for what's left to test. A toggle in
+Settings → Videos → Playback, off by default (`pausesDesktopVideoAfterUnlock`,
+`VideoFormat.pausesOnDesktopKey`). Off, everything works as above.
+
+macOS already does both halves for Mosaic's aerials, hidden behind Mosaic's
+window: it slows the video to a still at unlock and carries on from that frame
+at the next lock. So Mosaic takes its window away instead of pausing its own
+player, which can't read or set the aerial player's position.
+
+- **Which screens:** the desktop and the lock screen show the same source video
+  (the stored frame rate and quality may differ) at the same scaling
+  (`ScreenWallpapers.desktopMatchesLock`). Not Center: the catalog can't
+  describe it, so the aerial would show the video at another size.
+- **Handoff:** the window stays, playing, until macOS shows exactly that
+  video's aerial, and for about 1.5 s more to cover the WallpaperAgent restart,
+  then fades out. If the aerial can't be made, the window stays. Settings and
+  the panel say the video is being prepared (`WallpaperStore.isPreparingPause`).
+- **Lock copy:** a separate one, `<stem>-aerial-smooth.mov`, made for the
+  slowdown. It's deleted some time after the toggle is turned off.
+  - *Frames in between:* the player takes 5.5–7 s to stop, and the last seconds
+    cover under 0.3 s of video: 8 frames at 30 fps, which stutters. So
+    `FrameSmoother` makes up frames with VideoToolbox's frame rate conversion,
+    to at most 240 fps (120 at 4K, to keep decoding light; fewer for long
+    videos). An 11.9 s 2732×1440 30 fps video took 42 s (M4 Pro). If a Mac
+    can't do it, the copy has the video's own frames.
+  - *Repeated frames:* a video filmed at 25 fps and saved at 30 shows every
+    sixth frame twice. At full speed that's hard to see, but slowed down each
+    one is a visible freeze, and frames made in between only reproduce it. So
+    `RepeatedFrames` finds repeats that come at a regular rhythm, and
+    `FrameSmoother` leaves them out and spreads the rest evenly. The first test
+    video had 60 in 11.9 s; its copy went from 36 measured freezes to none.
+  - *Layers:* Apple's aerials have 240 fps in five temporal layers. The player
+    shows layers 0 and 1 (30 fps) and adds the others as it slows ("RAMP-DOWN
+    switch from level 1 to level 2"). VideoToolbox's four layers
+    (`BaseLayerFrameRate` at an eighth) don't work: the player never switched,
+    showed 60 fps throughout and stopped sooner. A likely reason is that their
+    layer 1 lacks `HEVCTemporalSubLayerAccess`, which Apple's has. So all
+    frames are in layers 0 and 1 (base at half the rate), which always show, and
+    the player logs its switches again. The cost is decoding all of them on the
+    lock screen: 16% of an M4 Pro's decoder per player at 2732×1440, 240 fps.
+  - *Length:* when the video's end falls inside the slowdown, macOS skips it
+    (`SkipRampDown: Next video has started playing`) and stops abruptly on the
+    first frame. So a shorter video is repeated to about a minute, by writing
+    its compressed samples again. That makes the abrupt stop rare, not
+    impossible.
+- **Asset ID:** the aerial has its own ID while the toggle applies. So turning
+  it on or off restarts WallpaperAgent once, and the assets used when it's off
+  stay as they were.
+
+Seen in the log (`video-player` category) on macOS 27.3 on 2026-12-28, for
+Mosaic's aerials before this was built:
+- After an unlock the player ramps down through levels 1 to 4 and stops about
+  5.5–7 s later.
+- The next lock starts within about 0.3 s of video time of where it stopped
+  (10.33 s, then 10.47 s).
+- The abrupt stop happened on 3 of 5 unlocks with a 5 s clip, and 1 of 6 with
+  what appears to be a 12 s one.
+
+Limits:
+- After WallpaperAgent restarts, the desktop shows the video's first frame
+  until the next lock.
+- Those restarts (a new Space, a changed video) can flash, as no window covers
+  them.
+- The desktop shows the lock copy: SDR, at most 3840 px.
+- If another screen has a lock picture but no desktop of Mosaic's, unlocking
+  puts macOS's settings back (`SystemWallpaperStore.restore`), which restarts
+  the agent and cuts the slowdown short.
 
 ## Bug found 2026-12-28: a picture can't be the screen saver
 On macOS 27.3 an idle lock showed Golden Gate on a screen whose lock screen was
@@ -135,7 +207,8 @@ loads, so this is harmless.
 - So the way in is to register the video as a custom aerial asset and make it
   the screen's desktop choice in `Index.plist`. Every open-source app that does
   this works the same way.
-- Mosaic's own video window keeps playing on the desktop, on top of it.
+- Mosaic's own video window keeps playing on the desktop, on top of it, unless
+  "Pause on Desktop After Unlock" applies.
 
 ## Open-source references
 

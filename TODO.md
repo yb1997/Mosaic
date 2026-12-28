@@ -5,6 +5,13 @@ after releasing 1.5.0 (video wallpapers, scaling, fades).
 
 ## Not yet verified
 
+- [ ] **Pause on Desktop After Unlock.** Works on the built-in screen, and the
+  slowdown is smooth (one 11.9 s video; `docs/LOCK_SCREEN_VIDEO.md`). Still to
+  test: that a lock carries on from the still frame with the final copy, an
+  idle lock, display sleep while locked, switching Spaces and a new Space, the
+  LG, a 4K video and one with fast motion, memory while preparing 4K (1.9 GB at
+  2732×1440), battery use on the lock screen, choosing a new video while it's
+  on, and how often a short video still stops abruptly.
 - [ ] **Still aerials for idle locks.** Tested on the built-in screen (macOS
   27.3). Still to test: the LG, a separate lock picture, a picture on one
   screen with a video on the other, and going from a video back to a picture.

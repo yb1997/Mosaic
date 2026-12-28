@@ -88,6 +88,9 @@ struct VideoFormat: Hashable, Sendable {
     static let frameRateKey = "videoFrameRate"
     static let qualityKey = "videoQuality"
     static let pausesOnBatteryKey = "pausesVideosOnBattery"
+    /// A video on both the desktop and the lock screen slows to a still on
+    /// the desktop after unlock, as macOS's own aerials do. Off by default.
+    static let pausesOnDesktopKey = "pausesDesktopVideoAfterUnlock"
 
     /// The format new videos are stored at, set in Settings.
     static func `default`(in defaults: UserDefaults = .standard) -> VideoFormat {
@@ -130,6 +133,9 @@ struct VideoFile: Hashable, Sendable {
     /// The lock screen's copy: HEVC with a half-rate base layer, which the
     /// aerial player needs (VideoEncoder.encodeAerial). Not itself a VideoFile name.
     var aerialName: String { "\(stem)-aerial.mov" }
+    /// The lock copy for a desktop that pauses after unlock: with frames made
+    /// up in between (FrameSmoother), and repeated if short (aerialRepeats).
+    var smoothAerialName: String { "\(stem)-aerial-smooth.mov" }
 
     private var stem: String { "\(sourceHash)-\(format.frameRate.rawValue)-\(format.quality.rawValue)" }
 

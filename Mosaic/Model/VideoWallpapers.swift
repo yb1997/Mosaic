@@ -36,8 +36,9 @@ final class VideoWallpapers {
     }
 
     /// Shows `video` on a screen (or takes it down when nil). With `fade`, a
-    /// new video fades in over what's there, and one taken down fades out
-    /// after `delay`, once the picture underneath has changed.
+    /// new video fades in over what's there, and one taken down fades out.
+    /// Either way one is only taken down after `delay`, once the picture
+    /// underneath has changed.
     func show(_ video: URL?, scaling: Scaling, on display: Display, fade: Bool, delay: Duration = .zero) {
         let current = screens[display.id]
         guard let video else {
@@ -70,10 +71,11 @@ final class VideoWallpapers {
 
     private func remove(_ screen: VideoScreen, displayID: String, fade: Bool, delay: Duration) {
         screens[displayID] = nil
-        guard fade else { return close(screen) }
+        guard fade || delay > .zero else { return close(screen) }
         leaving.insert(screen)
         Task { [weak self] in
             try? await Task.sleep(for: delay)
+            guard fade else { self?.close(screen); return }
             screen.disappear { self?.close(screen) }
         }
     }

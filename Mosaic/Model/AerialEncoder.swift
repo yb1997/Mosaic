@@ -15,10 +15,32 @@ import VideoToolbox
 /// needs low-latency rate control), so this drives VideoToolbox itself and
 /// writes the compressed samples through unchanged.
 extension VideoEncoder {
+    /// About how long a lock copy lasts, or more, when the desktop shows it too.
+    /// The aerial player skips its slowdown at unlock when the clip ends
+    /// during it, and stops on the first frame instead, so a short clip is
+    /// repeated to make that rare.
+    nonisolated static let longAerialSeconds: Double = 60
+
+    /// How many times a clip `seconds` long is repeated to last about
+    /// `longAerialSeconds`. One a little shorter than that isn't doubled.
+    nonisolated static func aerialRepeats(for seconds: Double) -> Int {
+        guard seconds.isFinite, seconds > 0 else { return 1 }
+        // Capped, so a nearly empty clip can't ask for thousands.
+        return Int(min(600, max(1, (longAerialSeconds / seconds - 0.1).rounded(.up))))
+    }
+
+    /// The same, for a video file.
+    nonisolated static func aerialRepeats(of source: URL) async throws -> Int {
+        aerialRepeats(for: try await AVURLAsset(url: source).load(.duration).seconds)
+    }
+
     /// Writes `source`'s video upright, at most `maxLongSide` pixels on its
-    /// long side, to `destination` (a `.mov`). `progress` gets 0–1 on a
-    /// background thread.
+    /// long side, to `destination` (a `.mov`), `repeats` times in a row.
+    /// `smooth` makes up to 240 frames a second, with the ones in between
+    /// made up (FrameSmoother), and throws if this Mac can't.
+    /// `progress` gets 0–1 on a background thread.
     nonisolated static func encodeAerial(_ source: URL, to destination: URL, maxLongSide: Int = minimumLongSide,
+                                         repeats: Int = 1, smooth: Bool = false,
                                          progress: @escaping @Sendable (Double) -> Void) async throws {
         let asset = AVURLAsset(url: source)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
@@ -56,19 +78,38 @@ extension VideoEncoder {
             instructions: [instruction],
             renderSize: CGSize(width: width, height: height)))
 
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
-        ])
-        output.videoComposition = composition
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw Failure(message: "The video can't be read.") }
-        reader.add(output)
+        func makeReader() throws -> (AVAssetReader, AVAssetReaderOutput) {
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderVideoCompositionOutput(videoTracks: [track], videoSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            ])
+            output.videoComposition = composition
+            output.alwaysCopiesSampleData = false
+            guard reader.canAdd(output) else { throw Failure(message: "The video can't be read.") }
+            reader.add(output)
+            return (reader, output)
+        }
+        let (reader, output) = try makeReader()
 
-        let session = try makeAerialSession(width: width, height: height, rate: rate)
+        let multiple = smooth ? FrameSmoother.multiple(rate: rate, seconds: duration.seconds, pixels: width * height) : 1
+        let session: VTCompressionSession
+        let frames: AerialSource
+        if multiple > 1 {
+            let (firstReader, firstOutput) = try makeReader()
+            let changes = try await RepeatedFrames.changes(firstReader, firstOutput)
+            let smoother = try FrameSmoother(width: width, height: height, multiple: multiple, sourceFrame: frameDuration, end: duration,
+                                             frames: changes.count + 1, repeated: RepeatedFrames.find(in: changes))
+            // The made-up frames add little, so half again the video's own rate does.
+            session = try makeAerialSession(width: width, height: height, rate: rate * Double(multiple),
+                                            bitRate: min(20_000_000, 1.5 * aerialBitRate(width: width, height: height, rate: rate)))
+            frames = .smooth(reader, output, smoother)
+        } else {
+            session = try makeAerialSession(width: width, height: height, rate: rate)
+            frames = .video(reader, output)
+        }
         let writer = try AVAssetWriter(outputURL: destination, fileType: .mov)
-        try await AerialPump(source: .video(reader, output), session: session, writer: writer, duration: duration)
+        try await AerialPump(source: frames, session: session, writer: writer, duration: duration, repeats: repeats)
             .run(progress: progress)
         progress(1)
     }
@@ -147,8 +188,15 @@ extension VideoEncoder {
         return buffer
     }
 
-    /// A hardware HEVC Main 10 session with a base layer at half `rate`.
-    /// `bitRate` is worked out from the size unless given.
+    /// About 0.07 bits per pixel per frame: 1080p24 ≈ 3.5 Mbps, 4K30 ≈ 17 Mbps.
+    private nonisolated static func aerialBitRate(width: Int, height: Int, rate: Double) -> Double {
+        min(25_000_000, max(4_000_000, Double(width * height) * rate * 0.07))
+    }
+
+    /// A hardware HEVC Main 10 session with a base layer at half `rate`: two
+    /// layers, which the aerial player always shows. It leaves out any above
+    /// them until it slows down, and with four of VideoToolbox's it never
+    /// added them. `bitRate` is worked out from the size unless given.
     private nonisolated static func makeAerialSession(width: Int, height: Int, rate: Double, bitRate: Double? = nil,
                                                       keyFrameInterval: Double = 1) throws -> VTCompressionSession {
         var created: VTCompressionSession?
@@ -160,8 +208,7 @@ extension VideoEncoder {
         guard status == noErr, let session = created else {
             throw Failure(message: "The lock screen video can't be encoded (\(status)).")
         }
-        // About 0.07 bits per pixel per frame: 1080p24 ≈ 3.5 Mbps, 4K30 ≈ 17 Mbps.
-        let bitRate = bitRate ?? min(25_000_000, max(4_000_000, Double(width * height) * rate * 0.07))
+        let bitRate = bitRate ?? aerialBitRate(width: width, height: height, rate: rate)
         let properties: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel),
             (kVTCompressionPropertyKey_RealTime, kCFBooleanFalse),
@@ -189,11 +236,20 @@ extension VideoEncoder {
 /// Where an aerial's frames come from.
 private enum AerialSource {
     case video(AVAssetReader, AVAssetReaderOutput)
+    /// A video with frames made up between its own.
+    case smooth(AVAssetReader, AVAssetReaderOutput, FrameSmoother)
     /// The same frame `frames` times, at `rate` frames a second.
     case still(CVPixelBuffer, frames: Int, rate: CMTimeScale)
 
+    private var reader: AVAssetReader? {
+        switch self {
+        case .video(let reader, _), .smooth(let reader, _, _): reader
+        case .still: nil
+        }
+    }
+
     func start() throws {
-        guard case .video(let reader, _) = self else { return }
+        guard let reader else { return }
         guard reader.startReading() else {
             throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.")
         }
@@ -206,17 +262,28 @@ private enum AerialSource {
             guard index < frames else { return nil }
             return (pixels, CMTime(value: CMTimeValue(index), timescale: rate), CMTime(value: 1, timescale: rate))
         case .video(let reader, let output):
-            while let sample = output.copyNextSampleBuffer() {
-                guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
-                return (pixels, sample.presentationTimeStamp, sample.duration)
-            }
-            if reader.status == .failed { throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.") }
-            return nil
+            return try Self.read(reader, output).map { ($0.pixels, $0.sample.presentationTimeStamp, $0.sample.duration) }
+        case .smooth(let reader, let output, let smoother):
+            return try smoother.next { try Self.read(reader, output).map { ($0.pixels, $0.sample.presentationTimeStamp) } }
         }
     }
 
+    private static func read(_ reader: AVAssetReader, _ output: AVAssetReaderOutput) throws -> (pixels: CVPixelBuffer, sample: CMSampleBuffer)? {
+        while let sample = output.copyNextSampleBuffer() {
+            if let pixels = CMSampleBufferGetImageBuffer(sample) { return (pixels, sample) }
+        }
+        if reader.status == .failed { throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.") }
+        return nil
+    }
+
+    /// Where a repeat starts, once every frame has been read.
+    func length(_ duration: CMTime) -> CMTime {
+        guard case .smooth(_, _, let smoother) = self else { return duration }
+        return CMTimeMultiply(smoother.frameDuration, multiplier: Int32(smoother.count))
+    }
+
     func cancel() {
-        if case .video(let reader, _) = self { reader.cancelReading() }
+        reader?.cancelReading()
     }
 }
 
@@ -229,6 +296,9 @@ private final class AerialPump: @unchecked Sendable {
     private let session: VTCompressionSession
     private let writer: AVAssetWriter
     private let duration: CMTime
+    private let repeats: Int
+    /// Every compressed sample, when they're to be written again.
+    private var written: [CMSampleBuffer] = []
     private var input: AVAssetWriterInput?
     private let queue = DispatchQueue(label: "in.ybear.Mosaic.aerialEncoder", qos: .utility)
     private let cancelled = OSAllocatedUnfairLock(initialState: false)
@@ -237,11 +307,12 @@ private final class AerialPump: @unchecked Sendable {
     private var encodeError: OSStatus = noErr
     private let lock = NSLock()
 
-    init(source: AerialSource, session: VTCompressionSession, writer: AVAssetWriter, duration: CMTime) {
+    init(source: AerialSource, session: VTCompressionSession, writer: AVAssetWriter, duration: CMTime, repeats: Int = 1) {
         self.source = source
         self.session = session
         self.writer = writer
         self.duration = duration
+        self.repeats = repeats
     }
 
     func run(progress: @escaping @Sendable (Double) -> Void) async throws {
@@ -288,6 +359,33 @@ private final class AerialPump: @unchecked Sendable {
         guard frames > 0 else { throw VideoEncoder.Failure(message: "The video has no frames.") }
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         try drain(waitBelow: 1)
+        try writeAgain()
+    }
+
+    /// Writes the compressed video again, `repeats` times in all. It starts
+    /// with a key frame, so it follows on from its own end, and nothing is
+    /// encoded twice.
+    private func writeAgain() throws {
+        guard repeats > 1, let input else { return }
+        let length = source.length(duration)
+        for round in 1..<repeats {
+            let start = CMTimeMultiply(length, multiplier: Int32(round))
+            for sample in written {
+                let timing = try sample.sampleTimingInfos().map { info in
+                    CMSampleTimingInfo(duration: info.duration, presentationTimeStamp: info.presentationTimeStamp + start,
+                                       decodeTimeStamp: info.decodeTimeStamp.isValid ? info.decodeTimeStamp + start : .invalid)
+                }
+                let copy = try CMSampleBuffer(copying: sample, withNewTiming: timing)
+                while !input.isReadyForMoreMediaData {
+                    if cancelled.withLock({ $0 }) { throw CancellationError() }
+                    if writer.status == .failed { break }
+                    usleep(2_000)
+                }
+                guard input.append(copy) else {
+                    throw writer.error ?? VideoEncoder.Failure(message: "The lock screen video can't be saved.")
+                }
+            }
+        }
     }
 
     /// Appends what the encoder has produced, waiting while more than
@@ -304,6 +402,7 @@ private final class AerialPump: @unchecked Sendable {
                     throw writer.error ?? VideoEncoder.Failure(message: "The lock screen video can't be saved.")
                 }
                 lock.withLock { _ = samples.removeFirst() }
+                if repeats > 1 { written.append(next) }
             } else if writer.status == .failed {
                 // A failed writer (say, a full disk) is never ready again.
                 throw writer.error ?? VideoEncoder.Failure(message: "The lock screen video can't be saved.")
@@ -320,6 +419,8 @@ private final class AerialPump: @unchecked Sendable {
         if let input { return input }
         let made = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: sample.formatDescription)
         made.expectsMediaDataInRealTime = false
+        // The default, 1/600 s, would space 240 frames a second unevenly.
+        if case .smooth(_, _, let smoother) = source { made.mediaTimeScale = smoother.frameDuration.timescale }
         guard writer.canAdd(made) else { throw VideoEncoder.Failure(message: "The lock screen video can't be saved.") }
         writer.add(made)
         guard writer.startWriting() else {

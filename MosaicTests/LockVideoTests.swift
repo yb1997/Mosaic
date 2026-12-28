@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 @testable import Mosaic
 
@@ -333,6 +333,135 @@ struct LockVideoSettingsTests {
         let video = VideoFile(sourceHash: String(repeating: "ab", count: 32), format: .standard)
         #expect(video.aerialName == "\(video.sourceHash)-30-balanced-aerial.mov")
         #expect(!VideoFile.isVideo(video.aerialName))
+        #expect(video.smoothAerialName == "\(video.sourceHash)-30-balanced-aerial-smooth.mov")
+        #expect(!VideoFile.isVideo(video.smoothAerialName))
+    }
+}
+
+/// When a desktop is handed to macOS to pause after unlock.
+@MainActor
+struct DesktopPauseTests {
+    private let video = VideoFile(sourceHash: String(repeating: "c", count: 64), format: .standard)
+
+    private func entry(desktop: String?, lock: String? = nil) -> ScreenWallpapers {
+        var entry = ScreenWallpapers()
+        entry.desktop = desktop
+        entry.lock = lock
+        return entry
+    }
+
+    @Test func sameVideoMatches() {
+        // Nothing of its own on the lock screen: it plays the desktop's.
+        #expect(entry(desktop: video.fileName).desktopMatchesLock)
+        #expect(entry(desktop: video.fileName, lock: video.fileName).desktopMatchesLock)
+        // The same source stored at other settings.
+        let smaller = VideoFile(sourceHash: video.sourceHash, format: VideoFormat(frameRate: .fps24, quality: .smaller))
+        #expect(entry(desktop: smaller.fileName, lock: video.fileName).desktopMatchesLock)
+        var same = entry(desktop: video.fileName, lock: "b.png")
+        #expect(!same.desktopMatchesLock)
+        same.lockSameAsDesktop = true
+        #expect(same.desktopMatchesLock)
+    }
+
+    @Test func differentWallpapersDoNotMatch() {
+        let other = VideoFile(sourceHash: String(repeating: "d", count: 64), format: .standard)
+        #expect(!entry(desktop: other.fileName, lock: video.fileName).desktopMatchesLock)
+        #expect(!entry(desktop: "a.png", lock: video.fileName).desktopMatchesLock)
+        #expect(!entry(desktop: nil, lock: video.fileName).desktopMatchesLock)
+        #expect(!entry(desktop: "a.png").desktopMatchesLock)
+        #expect(!ScreenWallpapers().desktopMatchesLock)
+    }
+
+    @Test func scalingHasToMatchToo() {
+        var both = entry(desktop: video.fileName, lock: video.fileName)
+        both.desktopScaling = .fit
+        #expect(!both.desktopMatchesLock)
+        both.lockScaling = .fit
+        #expect(both.desktopMatchesLock)
+        // An aerial would show Center as Fit.
+        both.desktopScaling = .center
+        both.lockScaling = .center
+        #expect(!both.desktopMatchesLock)
+    }
+
+    @Test func settingOffChangesNothing() throws {
+        let screen = entry(desktop: video.fileName)
+        let aerial = try #require(screen.lockAerial(pausesDesktop: false))
+        // The ID from before the setting existed, so nothing is made again.
+        #expect(aerial.assetID == AerialCatalog.assetID(for: video, scaling: .fill))
+        #expect(!aerial.isSmooth)
+        #expect(!screen.desktopIsAerial(activeAsset: aerial.assetID, pausesDesktop: false))
+    }
+
+    @Test func macOSTakesOverOnlyOnceItShowsThisVideo() throws {
+        let screen = entry(desktop: video.fileName)
+        let aerial = try #require(screen.lockAerial(pausesDesktop: true))
+        #expect(aerial.isSmooth)
+        #expect(aerial.assetID != AerialCatalog.assetID(for: video, scaling: .fill))
+        #expect(screen.desktopIsAerial(activeAsset: aerial.assetID, pausesDesktop: true))
+        // While its copy is made the screen has no aerial, or an older one.
+        #expect(!screen.desktopIsAerial(activeAsset: nil, pausesDesktop: true))
+        #expect(!screen.desktopIsAerial(activeAsset: AerialCatalog.assetID(for: video, scaling: .fill), pausesDesktop: true))
+    }
+
+    /// The smooth copy is only worth its space while the setting is on.
+    @Test func smoothCopyIsKeptWhileTheSettingIsOn() throws {
+        let sandbox = Sandbox()
+        try sandbox.writeState(#"{"TEST-DISPLAY": {"desktop": "\#(video.fileName)"}}"#)
+        for name in [video.fileName, video.aerialName, video.smoothAerialName] { try sandbox.addImage(name) }
+        sandbox.defaults.set(true, forKey: VideoFormat.pausesOnDesktopKey)
+        _ = sandbox.store()
+        #expect(sandbox.imageFiles == [video.fileName, video.aerialName, video.smoothAerialName])
+        sandbox.defaults.set(false, forKey: VideoFormat.pausesOnDesktopKey)
+        _ = sandbox.store()
+        #expect(sandbox.imageFiles == [video.fileName, video.aerialName])
+    }
+
+    @Test func pausedDesktopHasNoVideoToPause() throws {
+        let sandbox = Sandbox()
+        try sandbox.writeState(#"{"TEST-DISPLAY": {"desktop": "\#(video.fileName)"}}"#)
+        let display = Display(id: "TEST-DISPLAY", name: "Test Display", isMain: true, screen: NSScreen.screens[0])
+        let store = sandbox.store(displays: [display])
+        #expect(store.hasVideos)
+        store.pausedDesktops = [display.id]
+        #expect(!store.hasVideos)
+    }
+
+    /// The desktop plays on while the copy is made, so the app says so.
+    @Test func preparingIsShownUntilTheDesktopPauses() throws {
+        let sandbox = Sandbox()
+        try sandbox.writeState(#"{"TEST-DISPLAY": {"desktop": "\#(video.fileName)"}}"#)
+        let display = Display(id: "TEST-DISPLAY", name: "Test Display", isMain: true, screen: NSScreen.screens[0])
+        let store = sandbox.store(displays: [display])
+        #expect(!store.isPreparingPause(on: display))
+        sandbox.defaults.set(true, forKey: VideoFormat.pausesOnDesktopKey)
+        #expect(store.isPreparingPause(on: display))
+        store.pausedDesktops = [display.id]
+        #expect(!store.isPreparingPause(on: display))
+        store.pausedDesktops = []
+        store.failedLockVideos = [AerialCatalog.assetID(for: video, scaling: .fill, isSmooth: true)]
+        #expect(!store.isPreparingPause(on: display))
+        store.failedLockVideos = []
+        store.setScaling(.center, .desktop, display: display)
+        #expect(!store.isPreparingPause(on: display))
+    }
+
+    @Test func failureOfTheSmoothCopyIsShown() throws {
+        let sandbox = Sandbox()
+        try sandbox.writeState(#"{"TEST-DISPLAY": {"desktop": "\#(video.fileName)"}}"#)
+        let display = Display(id: "TEST-DISPLAY", name: "Test Display", isMain: true, screen: NSScreen.screens[0])
+        let store = sandbox.store(displays: [display])
+        store.failedLockVideos = [AerialCatalog.assetID(for: video, scaling: .fill, isSmooth: true)]
+        #expect(!store.lockVideoFailed(on: display))
+        sandbox.defaults.set(true, forKey: VideoFormat.pausesOnDesktopKey)
+        #expect(store.lockVideoFailed(on: display))
+    }
+
+    @Test func lockVideoUnderAnotherDesktopKeepsItsWindow() throws {
+        let screen = entry(desktop: "a.png", lock: video.fileName)
+        let aerial = try #require(screen.lockAerial(pausesDesktop: true))
+        #expect(aerial.assetID == AerialCatalog.assetID(for: video, scaling: .fill))
+        #expect(!screen.desktopIsAerial(activeAsset: aerial.assetID, pausesDesktop: true))
     }
 }
 

@@ -4,7 +4,8 @@ import Foundation
 /// macOS only animates aerial wallpapers there, so a screen whose lock screen
 /// plays a video gets that video as a custom aerial for its system wallpaper.
 /// On the desktop an aerial is a still frame; Mosaic's own window covers it
-/// with the desktop picture or video.
+/// with the desktop picture or video, unless Settings asks for the desktop to
+/// pause after unlock (ScreenWallpapers.desktopMatchesLock).
 ///
 /// A screen whose lock screen shows a picture needs an aerial as well, for
 /// when the Mac locks after sitting idle: the lock screen then shows the
@@ -23,6 +24,17 @@ final class LockScreenVideos {
         let assetID: String
         let file: VideoFile
         let scaling: Scaling
+        /// The desktop shows this aerial too (no window of Mosaic's over it),
+        /// so it's made for macOS's slowdown after unlock: with frames in
+        /// between, and long enough that it rarely ends meanwhile.
+        let isSmooth: Bool
+
+        init(file: VideoFile, scaling: Scaling, isSmooth: Bool) {
+            assetID = AerialCatalog.assetID(for: file, scaling: scaling, isSmooth: isSmooth)
+            self.file = file
+            self.scaling = scaling
+            self.isSmooth = isSmooth
+        }
     }
 
     /// A picture a screen's lock screen should show.
@@ -325,16 +337,19 @@ final class LockScreenVideos {
         let video = imagesDirectory.appendingPathComponent(wanted.file.fileName)
         let still = imagesDirectory.appendingPathComponent(wanted.file.stillName)
         let aerial = imagesDirectory.appendingPathComponent(wanted.file.aerialName)
+        let smoothAerial = imagesDirectory.appendingPathComponent(wanted.file.smoothAerialName)
         let scaling = wanted.scaling
+        let isSmooth = wanted.isSmooth
         let id = UUID()
         let task = Task { [weak self] in
             do {
                 let work = Task.detached(priority: .utility) { () -> Bool in
                     var claimed = try AerialCatalog.claimOverride()
                     if !AerialCatalog.isRegistered(asset) {
-                        try await Self.makeAerial(from: video, at: aerial)
+                        let copy = isSmooth ? smoothAerial : aerial
+                        try await Self.makeAerial(from: video, at: copy, smooth: isSmooth)
                         // Claims again: cleanup may have released it during the encode.
-                        if try AerialCatalog.register(asset, video: aerial, still: still, scaling: scaling) { claimed = true }
+                        if try AerialCatalog.register(asset, video: copy, still: still, scaling: scaling) { claimed = true }
                     }
                     return claimed
                 }
@@ -418,12 +433,24 @@ final class LockScreenVideos {
 
     /// Encodes the lock copy next to the stored video, unless it's there.
     /// Written elsewhere first, so a half-written file never has its name.
-    nonisolated private static func makeAerial(from video: URL, at aerial: URL) async throws {
+    nonisolated private static func makeAerial(from video: URL, at aerial: URL, smooth: Bool) async throws {
         let fileManager = FileManager.default
         guard !fileManager.fileExists(atPath: aerial.path) else { return }
         let temporary = fileManager.temporaryDirectory.appendingPathComponent("Mosaic-aerial-\(UUID().uuidString).mov")
         defer { try? fileManager.removeItem(at: temporary) }
-        try await VideoEncoder.encodeAerial(video, to: temporary) { _ in }
+        if smooth {
+            let repeats = try await VideoEncoder.aerialRepeats(of: video)
+            do {
+                try await VideoEncoder.encodeAerial(video, to: temporary, repeats: repeats, smooth: true) { _ in }
+            } catch where !(error is CancellationError) {
+                // It still pauses without them, only less smoothly.
+                Log.engine.error("Could not make frames in between: \(String(describing: error), privacy: .public)")
+                try? fileManager.removeItem(at: temporary)
+                try await VideoEncoder.encodeAerial(video, to: temporary, repeats: repeats) { _ in }
+            }
+        } else {
+            try await VideoEncoder.encodeAerial(video, to: temporary) { _ in }
+        }
         if !fileManager.fileExists(atPath: aerial.path) {
             try fileManager.moveItem(at: temporary, to: aerial)
         }

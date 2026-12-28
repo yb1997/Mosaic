@@ -34,6 +34,29 @@ struct ScreenWallpapers: Codable, Equatable {
         (effectiveLock ?? desktop).flatMap(VideoFile.init(fileName:))
     }
 
+    /// Whether the desktop and the lock screen show the same video the same
+    /// way, so the lock screen's aerial can stand in for the desktop. The two
+    /// may be stored at different settings. Not with Center: an aerial can't
+    /// show a video at its actual size.
+    var desktopMatchesLock: Bool {
+        guard let video = lockVideo, let desktopVideo = desktop.flatMap(VideoFile.init(fileName:)) else { return false }
+        return desktopVideo.sourceHash == video.sourceHash && desktopScaling == effectiveLockScaling && desktopScaling != .center
+    }
+
+    /// The aerial the lock screen needs, or nil when it shows a picture.
+    /// `pausesDesktop`: the setting (VideoFormat.pausesOnDesktopKey).
+    func lockAerial(pausesDesktop: Bool) -> LockScreenVideos.Wanted? {
+        lockVideo.map { .init(file: $0, scaling: effectiveLockScaling, isSmooth: pausesDesktop && desktopMatchesLock) }
+    }
+
+    /// Whether macOS shows the desktop itself, with no window of Mosaic's:
+    /// only once `activeAsset`, the aerial the screen has now, is this very
+    /// video. Until then (say, while its copy is made) the window plays on.
+    func desktopIsAerial(activeAsset: String?, pausesDesktop: Bool) -> Bool {
+        guard let wanted = lockAerial(pausesDesktop: pausesDesktop), wanted.isSmooth else { return false }
+        return wanted.assetID == activeAsset
+    }
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -147,6 +170,13 @@ final class WallpaperStore {
     /// Lock screen videos that couldn't be made, by aerial asset ID.
     var failedLockVideos: Set<String> = []
 
+    /// Screens whose desktop video macOS shows itself, paused after unlock,
+    /// by display ID. The engine sets it.
+    var pausedDesktops: Set<String> = []
+
+    /// Whether a desktop that shows the lock screen's video pauses after unlock.
+    var pausesDesktop: Bool { defaults.bool(forKey: VideoFormat.pausesOnDesktopKey) }
+
     static var defaultDirectory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Mosaic", isDirectory: true)
@@ -222,9 +252,9 @@ final class WallpaperStore {
         return imageURL(VideoFile(fileName: fileName)?.stillName ?? fileName)
     }
 
-    /// Whether any connected screen's desktop is a video.
+    /// Whether any connected screen's desktop is a video Mosaic plays.
     var hasVideos: Bool {
-        displays.contains { VideoFile.isVideo(wallpapers(for: $0).desktop) }
+        displays.contains { VideoFile.isVideo(wallpapers(for: $0).desktop) && !pausedDesktops.contains($0.id) }
     }
 
     func refreshDisplays() {
@@ -357,9 +387,15 @@ final class WallpaperStore {
 
     /// Whether this screen's lock screen video couldn't be made.
     func lockVideoFailed(on display: Display) -> Bool {
-        let entry = wallpapers(for: display)
-        guard let file = entry.lockVideo else { return false }
-        return failedLockVideos.contains(AerialCatalog.assetID(for: file, scaling: entry.effectiveLockScaling))
+        guard let aerial = wallpapers(for: display).lockAerial(pausesDesktop: pausesDesktop) else { return false }
+        return failedLockVideos.contains(aerial.assetID)
+    }
+
+    /// Whether this screen's desktop is going to pause after unlock but still
+    /// plays, because its lock copy is being made (15 s to over a minute).
+    func isPreparingPause(on display: Display) -> Bool {
+        pausesDesktop && wallpapers(for: display).desktopMatchesLock
+            && !pausedDesktops.contains(display.id) && !lockVideoFailed(on: display)
     }
 
     /// The original file a stored video was made from, if it's still there.
@@ -806,8 +842,11 @@ final class WallpaperStore {
         let entries = all.flatMap(\.values) + (undoable?.previous.values.map { $0 } ?? [])
         let named = Set(entries.flatMap { [$0.desktop, $0.lock] }.compactMap { $0 })
         // A video also needs its still frame, the bookmark to its original and
-        // its lock screen copy.
-        let videoFiles = named.compactMap(VideoFile.init(fileName:)).flatMap { [$0.stillName, $0.originalName, $0.aerialName] }
+        // its lock screen copy, and the smooth one while desktops pause.
+        let keepsSmooth = pausesDesktop
+        let videoFiles = named.compactMap(VideoFile.init(fileName:)).flatMap {
+            [$0.stillName, $0.originalName, $0.aerialName] + (keepsSmooth ? [$0.smoothAerialName] : [])
+        }
         let used = named.union(videoFiles).union(reservedImages).union(videoReservations.values.joined())
         let files = (try? FileManager.default.contentsOfDirectory(atPath: imagesDirectory.path)) ?? []
         for file in files where !used.contains(file) {

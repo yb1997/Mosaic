@@ -270,6 +270,7 @@ private struct VideoSettingsPane: View {
     @AppStorage(VideoFormat.frameRateKey) private var frameRate = VideoFormat.standard.frameRate
     @AppStorage(VideoFormat.qualityKey) private var quality = VideoFormat.standard.quality
     @AppStorage(VideoFormat.pausesOnBatteryKey) private var pausesOnBattery = false
+    @AppStorage(VideoFormat.pausesOnDesktopKey) private var pausesOnDesktop = false
     @State private var storageUsed: Int64?
 
     var body: some View {
@@ -295,6 +296,20 @@ private struct VideoSettingsPane: View {
                 Text("Playback")
             } footer: {
                 Text("Videos are muted and pause while hidden, locked, asleep or in Low Power Mode.")
+            }
+
+            Section {
+                Toggle("Pause on Desktop After Unlock", isOn: $pausesOnDesktop)
+                // The desktop keeps playing meanwhile, as if the switch did nothing.
+                if pausesOnDesktop, store.displays.contains(where: store.isPreparingPause) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Preparing the video. The desktop plays until it’s ready, which can take a few minutes.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("When the desktop and lock screen show the same video, it slows to a still on the desktop and carries on from there when you lock. This needs its own copy of the video, which takes time to make and more space. Not for videos set to Center.")
             }
 
             Section("Storage") {

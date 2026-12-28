@@ -27,6 +27,12 @@ final class WallpaperEngine {
     private let videos = VideoWallpapers()
     private let lockVideos: LockScreenVideos
     private var isAsleep = false
+    /// The setting as last applied, to notice when it changes.
+    private var pausesDesktop = false
+    /// How long a video's window stays up when macOS takes its desktop over:
+    /// WallpaperAgent has usually just been restarted, and draws the aerial
+    /// about 0.4 s later (macOS 27.3, M4 Pro).
+    private static let handoffDelay: Duration = .milliseconds(1500)
 
     /// A still of the macOS default wallpaper (the default itself is an
     /// aerial, which NSWorkspace can't set).
@@ -40,6 +46,7 @@ final class WallpaperEngine {
     init(store: WallpaperStore) {
         self.store = store
         lockVideos = LockScreenVideos(imagesDirectory: store.imagesDirectory)
+        pausesDesktop = store.pausesDesktop
         #if DEBUG
         // `-keepWallpapers YES` never touches the real wallpapers, e.g. for screenshots with sample images.
         if UserDefaults.standard.bool(forKey: "keepWallpapers") { return }
@@ -75,7 +82,13 @@ final class WallpaperEngine {
         observe(workspace, NSWorkspace.screensDidWakeNotification.rawValue) { $0.setAsleep(false) }
         observe(.default, Notification.Name.NSProcessInfoPowerStateDidChange.rawValue) { $0.updatePlayback() }
         observe(.default, VideoWallpapers.powerSourceDidChange.rawValue) { $0.updatePlayback() }
-        observe(.default, UserDefaults.didChangeNotification.rawValue) { $0.updatePlayback() }
+        observe(.default, UserDefaults.didChangeNotification.rawValue) { engine in
+            engine.updatePlayback()
+            // Only when this setting changed: applying writes defaults too.
+            guard engine.pausesDesktop != engine.store.pausesDesktop else { return }
+            engine.pausesDesktop = engine.store.pausesDesktop
+            engine.applyChange()
+        }
         VideoWallpapers.watchPowerSource()
         // This arrives several times in a row when a monitor is plugged in or
         // wakes, so act once things have settled.
@@ -162,16 +175,15 @@ final class WallpaperEngine {
         var stills: [String: LockScreenVideos.Still] = [:]
         for display in store.displays {
             let wallpapers = store.wallpapers(for: display)
-            let scaling = wallpapers.effectiveLockScaling
-            guard let file = wallpapers.lockVideo else {
+            guard let aerial = wallpapers.lockAerial(pausesDesktop: pausesDesktop) else {
                 if let picture = store.pictureURL(wallpapers.effectiveLock ?? wallpapers.desktop) {
                     let frame = display.screen.frame.size, scale = display.screen.backingScaleFactor
-                    stills[display.id] = .init(picture: picture, scaling: scaling,
+                    stills[display.id] = .init(picture: picture, scaling: wallpapers.effectiveLockScaling,
                                                pixels: CGSize(width: frame.width * scale, height: frame.height * scale))
                 }
                 continue
             }
-            wanted[display.id] = .init(assetID: AerialCatalog.assetID(for: file, scaling: scaling), file: file, scaling: scaling)
+            wanted[display.id] = aerial
         }
         lockVideos.update(wanted: wanted, connected: Set(store.displays.map(\.id)), picture: { [store, clearedDisplays] id in
             // A screen that's only empty gets back whatever it had before.
@@ -181,11 +193,27 @@ final class WallpaperEngine {
 
     /// Puts each screen's desktop video in its window, or takes it down.
     /// With `fade`, a removed video fades out once the picture under it has changed.
+    /// One whose desktop macOS takes over always waits for that, and fades
+    /// unless fading is turned off.
     private func showVideos(fade: Bool) {
         videos.keepOnly(Set(store.displays.map(\.id)))
+        let paused = Set(store.displays.filter(desktopIsAerial).map(\.id))
+        if store.pausedDesktops != paused { store.pausedDesktops = paused }
         for (display, video, scaling) in desiredVideos() {
-            videos.show(video, scaling: scaling, on: display, fade: fade, delay: WallpaperFade.agentDelay)
+            if paused.contains(display.id) {
+                videos.show(nil, scaling: scaling, on: display, fade: WallpaperFade.isEnabled, delay: Self.handoffDelay)
+            } else {
+                videos.show(video, scaling: scaling, on: display, fade: fade, delay: fade ? WallpaperFade.agentDelay : .zero)
+            }
         }
+    }
+
+    /// Whether macOS shows this screen's desktop video itself: it slows to a
+    /// still after unlock, and the lock screen carries on from there. Mosaic
+    /// can't do that in its own window, as it can't see or set where the
+    /// lock screen's player is.
+    private func desktopIsAerial(_ display: Display) -> Bool {
+        store.wallpapers(for: display).desktopIsAerial(activeAsset: lockVideos.active[display.id], pausesDesktop: pausesDesktop)
     }
 
     /// Each connected screen's desktop video, or nil where its desktop isn't
@@ -197,6 +225,7 @@ final class WallpaperEngine {
     private func desiredVideos() -> [(Display, URL?, Scaling)] {
         store.displays.map { display in
             let wallpapers = store.wallpapers(for: display)
+            if desktopIsAerial(display) { return (display, nil, wallpapers.desktopScaling) }
             let isActive = lockVideos.isActive(on: display.id)
             if wallpapers.desktop == nil, isActive {
                 let cover = clearedDisplays.contains(display.id) ? Self.defaultWallpaper : lockVideos.savedPicture(on: display.id)

@@ -164,7 +164,9 @@ struct DisplaySection: View {
                 }
             }
             if showsLockToggle, store.wallpapers(for: display).lockVideo != nil {
-                Text(store.lockVideoFailed(on: display) ? "The lock screen video couldn’t be made." : "Lock screen plays the video.")
+                Text(store.lockVideoFailed(on: display) ? "The lock screen video couldn’t be made."
+                    : store.isPreparingPause(on: display) ? "Preparing the video to pause on the desktop…"
+                    : "Lock screen plays the video.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

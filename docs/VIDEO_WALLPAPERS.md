@@ -16,7 +16,10 @@ frame submenu, hover playback, hiding frame rates above the source). How playbac
 - Pauses, with no setting, when the window is occluded (full-screen apps),
   when the Mac is locked or asleep, and in Low Power Mode. "Pause on battery
   power" is a setting, off by default. A "Pause videos" button shows in the
-  panel's bottom row while any video is set.
+  panel's bottom row while any desktop video plays in a window.
+- "Pause on Desktop After Unlock" (off by default) takes the window away on a
+  screen whose lock screen shows the same video, and macOS's aerial shows
+  there instead: see `docs/LOCK_SCREEN_VIDEO.md`.
 - Scaling: Fill, Fit and Stretch map to `videoGravity`; Center sizes the layer
   to the video's natural size.
 - Fades: a change to or from a video fades the video window in or out.
@@ -43,9 +46,9 @@ frame submenu, hover playback, hiding frame rates above the source). How playbac
   - Use default.
   - A footer line with the stored size and resolution, e.g. "45 MB · 4608×2592".
 - Settings, new "Videos" section: default Frame rate (30 fps) and Quality
-  (Balanced), Pause on battery power, and the total stored ("Wallpapers use
-  340 MB", Show in Finder). Footer: "New videos use these settings. Change one
-  screen's video from its tile's menu."
+  (Balanced), Pause on battery power, Pause on Desktop After Unlock, and the
+  total stored ("Wallpapers use 340 MB", Show in Finder). Footer: "New videos
+  use these settings. Change one screen's video from its tile's menu."
 
 ## Storage
 On import (and when a screen's video settings change):

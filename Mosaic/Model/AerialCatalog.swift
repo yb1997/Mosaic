@@ -40,8 +40,9 @@ nonisolated enum AerialCatalog {
 
     /// The asset ID for a stored video shown at a scaling: the same inputs
     /// always give the same ID, so registering again changes nothing.
-    static func assetID(for video: VideoFile, scaling: Scaling) -> String {
-        nameBasedID("mosaic-aerial|\(video.fileName)|\(scaling.rawValue)")
+    /// `isSmooth`: the copy for a desktop that pauses after unlock.
+    static func assetID(for video: VideoFile, scaling: Scaling, isSmooth: Bool = false) -> String {
+        nameBasedID("mosaic-aerial|\(video.fileName)|\(scaling.rawValue)\(isSmooth ? "|smooth" : "")")
     }
 
     /// The asset ID of a screen's still lock picture. It belongs to the

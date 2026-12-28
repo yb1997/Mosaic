@@ -11,6 +11,25 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Pause on Desktop After Unlock, in Settings → Videos → Playback, off by
+  default. When a screen's desktop and lock screen show the same video at the
+  same scaling, the video slows to a still frame on the desktop after you
+  unlock, and the next lock carries on from that frame, like macOS's own
+  aerials. Mosaic does this by taking its window away and letting macOS show
+  the aerial it already plays on the lock screen. It needs a second lock
+  copy of the video, which takes a while to make: with up to 240 frames a
+  second, the extra ones made up, and without the repeated frames of a video
+  converted from a lower rate, so the slowdown doesn't stutter, and with a
+  video under a minute repeated, because macOS stops abruptly when a video ends
+  while it's slowing down. Settings and the panel say while it's being made.
+  Screens set to Center, or with different videos, keep playing on the desktop
+  as before. Turning it on or off restarts WallpaperAgent once (every screen
+  flashes) if it applies to a screen. See docs/LOCK_SCREEN_VIDEO.md.
+
+### Changed
+- Pause Videos is hidden while no desktop video is playing in Mosaic's window.
+
 ## [1.7.0] - 2026-12-28
 
 ### Added
