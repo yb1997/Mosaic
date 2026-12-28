@@ -11,6 +11,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-28
+
 ### Added
 - Solid color wallpapers. Right-click a tile and choose Solid Color for one of
   twelve presets, or Custom Color… for the system color panel. The color is
@@ -220,7 +222,8 @@ All notable changes to this project are documented here. The format follows
 - Wallpapers are re-applied after switching Spaces, waking, and screen changes.
   The app does nothing in between.
 
-[Unreleased]: https://github.com/yb1997/Mosaic/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/yb1997/Mosaic/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/yb1997/Mosaic/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/yb1997/Mosaic/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/yb1997/Mosaic/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/yb1997/Mosaic/compare/v1.3.0...v1.4.0
