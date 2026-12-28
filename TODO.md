@@ -9,6 +9,11 @@ after releasing 1.5.0 (video wallpapers, scaling, fades).
   27.3). Still to test: the LG, a separate lock picture, a picture on one
   screen with a video on the other, and going from a video back to a picture.
 
+- [ ] **Solid color wallpapers.** Store side is unit-tested (screen-sized PNG,
+  same color stored once). Not yet tried by hand: the Solid Color submenu and
+  its swatches, Custom Color… (the color panel comes to the front, only the
+  color held for a moment is applied, the Dock icon goes away when it closes),
+  and a color on the lock screen.
 - [ ] **Screen-change debounce.** Plugging in or waking a monitor should
   re-apply wallpapers once, 300 ms after the notifications stop
   (`WallpaperEngine`). Not seen happen on a real monitor change yet.

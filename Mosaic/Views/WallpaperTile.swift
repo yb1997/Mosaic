@@ -150,6 +150,22 @@ struct WallpaperTile: View {
 
         Button("Choose Image or Video…", systemImage: "photo.badge.plus", action: choose)
             .disabled(isLinked || isImporting)
+        Menu("Solid Color", systemImage: "paintpalette") {
+            ForEach(SolidColor.presets) { preset in
+                Button {
+                    store.setColor(preset.color, slot: slot, display: display)
+                } label: {
+                    Label { Text(preset.name) } icon: { Image(nsImage: SolidColor.swatch(preset.color)) }
+                }
+            }
+            Divider()
+            Button("Custom Color…") {
+                // Close the menu panel first: it floats above other windows and would cover the color panel.
+                dismiss()
+                SolidColorPanel.shared.open(store: store, slot: slot, display: display)
+            }
+        }
+        .disabled(isLinked || isImporting)
 
         if !others.isEmpty {
             Divider()

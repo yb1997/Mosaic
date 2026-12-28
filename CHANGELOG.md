@@ -11,6 +11,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Solid color wallpapers. Right-click a tile and choose Solid Color for one of
+  twelve presets, or Custom Color… for the system color panel. The color is
+  stored as a screen-sized PNG, so it works with scaling, fades, profiles and
+  copying to other screens like any image.
+
+### Changed
+- The Settings window has a fixed size and can no longer be resized.
+
 ### Fixed
 - A Mac that locked after sitting idle showed Golden Gate instead of the lock
   screen picture. An idle lock shows the screen saver, and macOS can't use a

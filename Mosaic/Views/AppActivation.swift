@@ -43,7 +43,9 @@ enum AppActivation {
     /// Goes back to being a menu bar app, unless a picker or Settings is still open.
     /// `closing` is a picker that is on its way out.
     static func endIfIdle(closing: NSWindow? = nil) {
-        let pickerOpen = NSApp.windows.contains { $0 is NSOpenPanel && $0 !== closing && $0.isVisible }
+        let pickerOpen = NSApp.windows.contains {
+            ($0 is NSOpenPanel || $0 is NSColorPanel) && $0 !== closing && $0.isVisible
+        }
         if !pickerOpen, settingsWindow?.isVisible != true {
             NSApp.setActivationPolicy(.accessory)
         }

@@ -18,10 +18,16 @@ struct MosaicApp: App {
             engine = nil
             return
         }
+        #if DEBUG
+        let snapshotting = UserDefaults.standard.string(forKey: "snapshotMenu") != nil
+        #else
+        let snapshotting = false
+        #endif
+        // A snapshot run renders and quits; it mustn't stop the copy in use.
+        if !snapshotting { BuildFlavor.enforceSingleInstance() }
         let store = WallpaperStore()
         _store = State(initialValue: store)
         #if DEBUG
-        let snapshotting = UserDefaults.standard.string(forKey: "snapshotMenu") != nil
         // Don't touch real wallpapers with fake displays.
         engine = WallpaperEngine(store: snapshotting ? WallpaperStore() : store)
         MenuSnapshot.runIfRequested(store: store)
@@ -37,19 +43,18 @@ struct MosaicApp: App {
     }
 
     var body: some Scene {
-        MenuBarExtra("Mosaic", systemImage: "photo.on.rectangle.angled") {
+        MenuBarExtra(BuildFlavor.isDebug ? "Mosaic (Debug)" : "Mosaic", systemImage: "photo.on.rectangle.angled") {
             MenuContent()
                 .environment(store)
         }
         .menuBarExtraStyle(.window)
 
-        Window("Mosaic Settings", id: "settings") {
+        Window(BuildFlavor.settingsTitle, id: "settings") {
             SettingsView()
                 .environment(loginItem)
                 .environment(store)
         }
-        .windowResizability(.contentMinSize)
-        .defaultSize(width: 715, height: 500)
+        .windowResizability(.contentSize)
         .defaultLaunchBehavior(.suppressed)
     }
 }

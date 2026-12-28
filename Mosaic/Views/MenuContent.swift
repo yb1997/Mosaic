@@ -18,6 +18,10 @@ struct MenuContent: View {
     var body: some View {
         let scrolls = store.displays.count > maxVisibleDisplays
         VStack(alignment: .leading, spacing: 14) {
+            if BuildFlavor.isDebug {
+                DebugBuildBadge()
+                    .frame(width: contentWidth)
+            }
             ProfileBar()
                 .frame(width: contentWidth)
 

@@ -245,6 +245,35 @@ struct StoreDisplayTests {
         #expect(sandbox.imageFiles == [try #require(chosen)])
     }
 
+    @Test func solidColorIsAScreenSizedPNGStoredOnce() async throws {
+        let sandbox = Sandbox()
+        let display = testDisplay()
+        let store = sandbox.store(displays: [display])
+        let navy = NSColor(srgbRed: 0.07, green: 0.13, blue: 0.29, alpha: 1)
+
+        store.setColor(navy, slot: .desktop, display: display)
+        try await waitForImports(store, display)
+        // The same color in another color space gives the same file.
+        store.setColor(try #require(navy.usingColorSpace(.displayP3)), slot: .lock, display: display)
+        try await waitForImports(store, display)
+
+        let wallpapers = store.wallpapers(for: display)
+        let name = try #require(wallpapers.desktop)
+        #expect(name.hasSuffix(".png"))
+        #expect(wallpapers.lock == name)
+        #expect(sandbox.imageFiles == [name])
+
+        let url = sandbox.images.appendingPathComponent(name)
+        let image = try #require(NSBitmapImageRep(data: try Data(contentsOf: url)))
+        let screen = display.screen
+        #expect(image.pixelsWide == Int(screen.frame.width * screen.backingScaleFactor))
+        #expect(image.pixelsHigh == Int(screen.frame.height * screen.backingScaleFactor))
+        var pixel = [Int](repeating: 0, count: 4)
+        image.getPixel(&pixel, atX: 3, y: 3)
+        let expected = SolidColor.components(of: navy)
+        #expect(Array(pixel.prefix(3)) == [Int(expected.red), Int(expected.green), Int(expected.blue)])
+    }
+
     @Test func sameImageIsStoredOnce() async throws {
         let sandbox = Sandbox()
         let display = testDisplay()

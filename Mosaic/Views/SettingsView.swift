@@ -57,6 +57,12 @@ struct SettingsView: View {
             // Show the desktop through the sidebar, blurred, even when the window isn't active.
             .scrollContentBackground(.hidden)
             .background(SidebarBlur().ignoresSafeArea())
+            .safeAreaInset(edge: .bottom) {
+                if BuildFlavor.isDebug {
+                    DebugBuildBadge(showsVersion: false)
+                        .padding(12)
+                }
+            }
             .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
             .toolbar(removing: .sidebarToggle)
         } detail: {
@@ -86,7 +92,7 @@ struct SettingsView: View {
                 }
             }
         }
-        .frame(minWidth: 680, minHeight: 450)
+        .frame(width: 680, height: 450)
         .background(SettingsWindowTracker())
     }
 

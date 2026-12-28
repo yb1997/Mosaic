@@ -253,6 +253,28 @@ final class WallpaperStore {
         }
     }
 
+    /// Uses a plain color: renders it as a PNG the size of the screen, then
+    /// stores it like a picked image (docs: `SolidColor`).
+    func setColor(_ color: NSColor, slot: Slot, display: Display) {
+        let destination = beginImport(slot: slot, displayID: display.id, fileExtension: "png")
+        let displayID = display.id
+        let rgb = SolidColor.components(of: color)
+        let frame = display.screen.frame
+        let pixels = CGSize(width: frame.width * display.screen.backingScaleFactor,
+                            height: frame.height * display.screen.backingScaleFactor)
+        Task {
+            let error = await Task.detached(priority: .userInitiated) { () -> Error? in
+                do {
+                    try SolidColor.writePNG(red: rgb.red, green: rgb.green, blue: rgb.blue, pixels: pixels, to: destination)
+                    return nil
+                } catch {
+                    return error
+                }
+            }.value
+            finishImport(destination, error: error, sourceName: "Solid color", slot: slot, displayID: displayID)
+        }
+    }
+
     /// Uses a picked or dropped file: a video goes through `setVideo`, anything else is copied as an image.
     func setMedia(from source: URL, slot: Slot, display: Display) {
         if VideoFile.isVideoSource(source) {
