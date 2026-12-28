@@ -11,6 +11,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A Mac that locked after sitting idle showed Golden Gate instead of the lock
+  screen picture. An idle lock shows the screen saver, and macOS can't use a
+  picture as one, so Mosaic now makes a still aerial of each screen's lock
+  picture and sets that as the screen saver. The wallpaper itself stays a
+  picture. In System Settings, "Use Screen Saver" changes from Automatic to
+  Custom; it goes back when the screen has no picture left in Mosaic. A screen
+  saver you chose yourself is left alone, except while another screen plays a
+  lock video. WallpaperAgent restarts once (every screen flashes) when this is
+  first set up, not when the picture changes. Mosaic's aerial list now stays in
+  use while any screen has a lock picture, not only a video.
+- Mosaic's aerial list starts from the one macOS is using, not an older copy on
+  disk. The older one made macOS download its Golden Gate video (600 MB) again.
+
 ## [1.6.0] - 2026-11-10
 
 ### Added

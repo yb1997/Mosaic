@@ -5,6 +5,10 @@ after releasing 1.5.0 (video wallpapers, scaling, fades).
 
 ## Not yet verified
 
+- [ ] **Still aerials for idle locks.** Tested on the built-in screen (macOS
+  27.3). Still to test: the LG, a separate lock picture, a picture on one
+  screen with a video on the other, and going from a video back to a picture.
+
 - [ ] **Screen-change debounce.** Plugging in or waking a monitor should
   re-apply wallpapers once, 300 ms after the notifications stop
   (`WallpaperEngine`). Not seen happen on a real monitor change yet.

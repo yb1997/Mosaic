@@ -19,15 +19,25 @@ that led here follow below.
   the scaling, so registering is idempotent.
 - **Override:** the extension only sees a custom asset through an override
   (bug below). With none set, Mosaic makes `aerials/mosaic/entries.json` from
-  the current catalog and sets `AerialManifestForceLocal` and
+  the extension's built-in catalog (the manifest on disk can be older, and then
+  macOS downloads Golden Gate again, 600 MB) and sets `AerialManifestForceLocal` and
   `AerialManifestLocalPathOverride` to it. It uses another app's override if
-  one is in place, and removes its own once it has no lock videos. While
+  one is in place, and removes its own once it has no lock videos or stills. While
   Mosaic's override is on, the list of Apple's aerials doesn't update.
-- **Screens without a video:** while any screen plays one, the others' `Idle`
-  choices become their lock picture on every Space, so an idle lock matches
-  the menu. What was there is saved, and comes back when the last video stops.
-  Changing such a screen's picture restarts WallpaperAgent (every screen
-  flashes). `Spaces/<id>/Default` entries aren't touched.
+- **Screens showing a picture:** an idle lock shows the screen saver, and a
+  picture can't be one (bug below), so `VideoEncoder.encodeStill` makes a 10 s
+  aerial of the lock picture that never changes: the screen's own pixels, the
+  scaling baked in, one key frame so it doesn't pulse. It goes in `Idle` on
+  every Space and `Desktop` stays the picture; a `linked` entry is split into
+  `individual`. What was there is saved (`lockVideoScreenSavers`), including
+  that it was linked, and comes back when Mosaic has no picture for the screen.
+  - The asset ID belongs to the screen (`AerialCatalog.stillID`), so a new
+    picture replaces the file and nothing restarts. `lockStills` in the app's
+    defaults says what each file shows.
+  - A screen saver somebody chose is only replaced while another screen plays
+    a video.
+  - `Spaces/<id>/Default` entries aren't written; the agent updates the current
+    Space's, and `SystemDefault`, itself.
 - **System wallpaper:** `LockScreenVideos.update` writes the aerial into every
   entry for the screen in `Index.plist` and restarts WallpaperAgent, only
   when something changed and never while locked. What the screen had before
@@ -39,6 +49,17 @@ that led here follow below.
   the aerial's still frame (`VideoScreen` shows pictures too).
 - **Repair:** on launch and wake Mosaic re-reads which screens show its
   aerials and mends a catalog it left invalid.
+
+## Bug found 2026-12-28: a picture can't be the screen saver
+On macOS 27.3 an idle lock showed Golden Gate on a screen whose lock screen was
+a picture. The agent logs `Screen saver is not supported for choice <private>;
+falling back to system default` for a `linked` picture and for a picture in
+`Idle`, then plays its default aerial. The earlier notes here (a `linked`
+screen shows its one choice either way; a picture in `Idle` works) were wrong
+for pictures, at least on 27.3. Hence the still aerials.
+
+Color: Core Image has to render the still in `CGColorSpace.coreMedia709`.
+`itur_709` has another curve and comes out too bright in a video player.
 
 ## Bug found 2026-11-08: no override, no custom aerials
 Native Aerials' override was on during all the earlier testing. Once it was
@@ -157,7 +178,7 @@ loads, so this is harmless.
   to user idle") just before the lock, WallpaperAgent gets an `idle` assertion
   with `contentType: screenSaver`, and each screen keeps showing its `Idle`
   choice through the lock. A `linked` screen shows its one `Linked` choice
-  either way; an `individual` one showed its old screen saver (Tahoe Night)
+  either way (only if it's an aerial, see the 2026-12-28 bug); an `individual` one showed its old screen saver (Tahoe Night)
   instead of the video. So Mosaic writes the aerial into every `Idle` of an
   `individual` screen too, saves what was there first (by entry, in the
   `lockVideoScreenSavers` default), and puts it back when the video stops,

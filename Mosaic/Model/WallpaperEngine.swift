@@ -4,7 +4,9 @@ import AppKit
 /// the lock screen, so a separate lock image is done by swapping the desktop
 /// while the screen is locked (see Spikes/README.md). A lock screen video
 /// instead becomes the screen's system wallpaper for good, as a custom aerial,
-/// with Mosaic's window showing the desktop on top (LockScreenVideos).
+/// with Mosaic's window showing the desktop on top (LockScreenVideos). A lock
+/// picture also becomes a still aerial for the screen saver, which is what a
+/// Mac that locks after sitting idle shows.
 /// Everything is driven by notifications; nothing polls.
 @MainActor
 final class WallpaperEngine {
@@ -157,19 +159,24 @@ final class WallpaperEngine {
     private func updateLockVideos() {
         guard !isLocked else { return }
         var wanted: [String: LockScreenVideos.Wanted] = [:]
+        var stills: [String: LockScreenVideos.Still] = [:]
         for display in store.displays {
             let wallpapers = store.wallpapers(for: display)
-            guard let file = wallpapers.lockVideo else { continue }
             let scaling = wallpapers.effectiveLockScaling
+            guard let file = wallpapers.lockVideo else {
+                if let picture = store.pictureURL(wallpapers.effectiveLock ?? wallpapers.desktop) {
+                    let frame = display.screen.frame.size, scale = display.screen.backingScaleFactor
+                    stills[display.id] = .init(picture: picture, scaling: scaling,
+                                               pixels: CGSize(width: frame.width * scale, height: frame.height * scale))
+                }
+                continue
+            }
             wanted[display.id] = .init(assetID: AerialCatalog.assetID(for: file, scaling: scaling), file: file, scaling: scaling)
         }
         lockVideos.update(wanted: wanted, connected: Set(store.displays.map(\.id)), picture: { [store, clearedDisplays] id in
             // A screen that's only empty gets back whatever it had before.
             store.pictureURL(store.screens[id]?.desktop) ?? (clearedDisplays.contains(id) ? Self.defaultWallpaper : nil)
-        }, fallbackPicture: Self.defaultWallpaper, lockPicture: { [store] id in
-            let wallpapers = store.screens[id]
-            return store.pictureURL(wallpapers?.effectiveLock ?? wallpapers?.desktop)
-        })
+        }, fallbackPicture: Self.defaultWallpaper, lockStills: stills)
     }
 
     /// Puts each screen's desktop video in its window, or takes it down.

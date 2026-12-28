@@ -129,10 +129,32 @@ nonisolated enum SystemWallpaperStore {
         }
     }
 
-    /// Whether every screen saver choice for the screen is the picture `image`.
-    static func screenSaverShows(image: URL, on displayID: String, in store: NSDictionary) -> Bool {
-        entries(for: displayID, in: store).filter(hasIdle).allSatisfy {
-            imageAddress(of: choice(in: $0, surface: "Idle")) == image.absoluteString
+    /// Whether an entry's screen saver is one a still aerial should take the
+    /// place of. macOS can't show a picture as a screen saver: it logs "Screen
+    /// saver is not supported for choice" and plays its default (Golden Gate).
+    /// That goes for a linked picture ("Automatic" in System Settings) and a
+    /// picture in `Idle`, and no choice at all gives the default too. A screen
+    /// saver somebody chose is left alone, unless `any`. `mine` are Mosaic's
+    /// own aerials.
+    private static func takesStill(_ entry: NSDictionary, any: Bool, mine: Set<String>) -> Bool {
+        guard hasIdle(entry) else {
+            let linked = choice(in: entry)
+            return linked?["Provider"] as? String == imageProvider || aerialAsset(of: linked).map(mine.contains) ?? false
+        }
+        guard !any, let idle = choice(in: entry, surface: "Idle") else { return true }
+        let provider = idle["Provider"] as? String
+        return provider == imageProvider || provider == "default" || aerialAsset(of: idle).map(mine.contains) ?? false
+    }
+
+    /// Whether the screen has an entry a still aerial belongs in.
+    static func takesStill(on displayID: String, in store: NSDictionary, any: Bool, mine: Set<String>) -> Bool {
+        entries(for: displayID, in: store).contains { takesStill($0, any: any, mine: mine) }
+    }
+
+    /// Whether every entry a still aerial belongs in has `assetID` as its screen saver.
+    static func showsStill(_ assetID: String, on displayID: String, in store: NSDictionary, any: Bool, mine: Set<String>) -> Bool {
+        entries(for: displayID, in: store).filter { takesStill($0, any: any, mine: mine) }.allSatisfy {
+            hasIdle($0) && aerialAsset(of: choice(in: $0, surface: "Idle")) == assetID
         }
     }
 
@@ -143,23 +165,33 @@ nonisolated enum SystemWallpaperStore {
         }
     }
 
-    /// Makes every screen saver choice for the screen the picture `image`,
-    /// leaving its wallpaper alone.
-    static func setScreenSaver(image: URL, on displayID: String, in store: NSMutableDictionary, now: Date = Date()) -> Bool {
-        guard let choice = imageChoice(image) else { return false }
-        let all = entries(for: displayID, in: store).filter(hasIdle)
-        guard !all.isEmpty else { return false }
-        for entry in all { entry["Idle"] = surfaceValue(choice, options: nil, now: now) }
-        return true
+    /// Makes still aerial `assetID` the screen saver in every entry it
+    /// belongs in (see `takesStill`), leaving the wallpaper alone. A linked
+    /// entry has one choice for both, so it's split in two.
+    static func setStill(_ assetID: String, on displayID: String, in store: NSMutableDictionary, any: Bool, mine: Set<String>, now: Date = Date()) -> Bool {
+        guard let choice = aerialChoice(assetID) else { return false }
+        let all = entries(for: displayID, in: store).filter { takesStill($0, any: any, mine: mine) }
+        for entry in all {
+            if !hasIdle(entry) {
+                entry["Desktop"] = entry["Linked"]
+                entry["Linked"] = nil
+                entry["Type"] = "individual"
+            }
+            entry["Idle"] = surfaceValue(choice, options: nil, now: now)
+        }
+        return !all.isEmpty
+    }
+
+    private static func aerialChoice(_ assetID: String) -> NSDictionary? {
+        guard let configuration = try? PropertyListSerialization.data(fromPropertyList: ["assetID": assetID], format: .binary, options: 0)
+        else { return nil }
+        return ["Configuration": configuration, "Files": [] as NSArray, "Provider": aerialProvider]
     }
 
     /// Makes every entry for the screen show aerial `assetID`, as its
     /// wallpaper and as its screen saver.
     static func setAerial(_ assetID: String, on displayID: String, in store: NSMutableDictionary, now: Date = Date()) -> Bool {
-        guard let configuration = try? PropertyListSerialization.data(fromPropertyList: ["assetID": assetID], format: .binary, options: 0)
-        else { return false }
-        let choice: NSDictionary = ["Configuration": configuration, "Files": [] as NSArray, "Provider": aerialProvider]
-        guard set(choice, options: nil, on: displayID, in: store, now: now) else { return false }
+        guard let choice = aerialChoice(assetID), set(choice, options: nil, on: displayID, in: store, now: now) else { return false }
         for entry in entries(for: displayID, in: store) where hasIdle(entry) {
             entry["Idle"] = surfaceValue(choice, options: nil, now: now)
         }
@@ -169,16 +201,39 @@ nonisolated enum SystemWallpaperStore {
     /// The screen saver choice of each entry for the screen, by entry key,
     /// leaving out Mosaic's own (an aerial in `ignoring`, a picture in
     /// `picturesIn`), as a property list to keep until `restoreScreenSavers`
-    /// puts them back.
-    static func screenSavers(on displayID: String, in store: NSDictionary, ignoring: Set<String>, picturesIn: URL? = nil) -> Data? {
+    /// puts them back. A linked entry showing a picture has none, which is
+    /// saved too, as `setStill` splits it. With `stillAny`, only the entries
+    /// `setStill` changes when given that as `any`.
+    static func screenSavers(on displayID: String, in store: NSDictionary, ignoring: Set<String>, picturesIn: URL? = nil, stillAny: Bool? = nil) -> Data? {
         var saved: [String: Any] = [:]
-        for (key, entry) in keyedEntries(for: displayID, in: store) where hasIdle(entry) {
+        for (key, entry) in keyedEntries(for: displayID, in: store) {
+            if let stillAny, !takesStill(entry, any: stillAny, mine: ignoring) { continue }
+            guard hasIdle(entry) else {
+                if choice(in: entry)?["Provider"] as? String == imageProvider { saved[key] = wasLinked }
+                continue
+            }
             guard let idle = entry["Idle"] as? NSDictionary else { continue }
             if isMosaics(choice(in: entry, surface: "Idle"), assets: ignoring, picturesIn: picturesIn) { continue }
             saved[key] = idle
         }
         return try? PropertyListSerialization.data(fromPropertyList: saved, format: .binary, options: 0)
     }
+
+    /// Whether saved screen savers include one somebody chose, not just a
+    /// picture, macOS's default or a linked wallpaper.
+    static func hasChosenScreenSaver(_ saved: Data?) -> Bool {
+        let choices = saved.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? NSDictionary } ?? [:]
+        return choices.allValues.contains {
+            guard let value = $0 as? NSDictionary, value != wasLinked,
+                  let first = ((value["Content"] as? NSDictionary)?["Choices"] as? [NSDictionary])?.first
+            else { return false }
+            let provider = first["Provider"] as? String
+            return provider != imageProvider && provider != "default"
+        }
+    }
+
+    /// Saved in place of a screen saver for an entry that was linked.
+    private static var wasLinked: NSDictionary { ["MosaicWasLinked": true] }
 
     /// The wallpaper choice of each entry for the screen, by entry key,
     /// leaving out Mosaic's own, to keep until `restoreWallpapers` puts them
@@ -239,7 +294,9 @@ nonisolated enum SystemWallpaperStore {
     /// Puts back the screen saver choices `screenSavers` saved, in the
     /// entries that still show something of Mosaic's (one of the aerials in
     /// `assets`, a picture in `picturesIn`). One with nothing saved loses its
-    /// screen saver choice, so macOS uses its default. Entries showing
+    /// screen saver choice, so macOS uses its default; one that was linked is
+    /// again, with the wallpaper it has now, and so is a newer Space's if the
+    /// screen's top-level entry was. Entries showing
     /// anything else were changed since (in System Settings) and are left
     /// alone. Returns whether anything changed.
     @discardableResult
@@ -248,8 +305,17 @@ nonisolated enum SystemWallpaperStore {
         var changed = false
         for (key, entry) in keyedEntries(for: displayID, in: store) where hasIdle(entry) {
             guard isMosaics(choice(in: entry, surface: "Idle"), assets: assets, picturesIn: picturesIn) else { continue }
-            entry["Idle"] = choices[key]
             changed = true
+            let topWasLinked = choices[""] as? NSDictionary == wasLinked
+            let saved = choices[key] as? NSDictionary ?? (topWasLinked ? wasLinked : nil)
+            if saved == wasLinked, let desktop = entry["Desktop"] {
+                entry["Linked"] = desktop
+                entry["Desktop"] = nil
+                entry["Idle"] = nil
+                entry["Type"] = "linked"
+            } else {
+                entry["Idle"] = saved == wasLinked ? nil : saved
+            }
         }
         return changed
     }

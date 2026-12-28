@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import os
 import VideoToolbox
 
@@ -67,13 +68,89 @@ extension VideoEncoder {
 
         let session = try makeAerialSession(width: width, height: height, rate: rate)
         let writer = try AVAssetWriter(outputURL: destination, fileType: .mov)
-        try await AerialPump(reader: reader, output: output, session: session, writer: writer, duration: duration)
+        try await AerialPump(source: .video(reader, output), session: session, writer: writer, duration: duration)
             .run(progress: progress)
         progress(1)
     }
 
+    /// Writes `picture` as an unmoving aerial of exactly `pixels`, laid out
+    /// the way `scaling` shows it on a screen that size (the catalog can't
+    /// describe Center), to `destination` (a `.mov`). macOS can't show a
+    /// picture as a screen saver, only an aerial (docs/LOCK_SCREEN_VIDEO.md).
+    nonisolated static func encodeStill(_ picture: URL, scaling: Scaling, pixels: CGSize, to destination: URL) async throws {
+        let frame = try stillFrame(picture, scaling: scaling, pixels: pixels)
+        let rate = 24
+        let frames = 10 * rate
+        // One key frame: repeating them would make the picture pulse.
+        let session = try makeAerialSession(width: CVPixelBufferGetWidth(frame), height: CVPixelBufferGetHeight(frame),
+                                            rate: Double(rate), bitRate: 25_000_000, keyFrameInterval: 10)
+        let writer = try AVAssetWriter(outputURL: destination, fileType: .mov)
+        try await AerialPump(source: .still(frame, frames: frames, rate: CMTimeScale(rate)), session: session, writer: writer,
+                             duration: CMTime(value: CMTimeValue(frames), timescale: CMTimeScale(rate)))
+            .run { _ in }
+    }
+
+    /// The size a still aerial is made at for a screen: its own pixels, even
+    /// and at most `minimumLongSide` on the long side.
+    nonisolated static func stillSize(for pixels: CGSize) -> CGSize {
+        let scale = min(1, CGFloat(minimumLongSide) / max(pixels.width, pixels.height, 1))
+        func even(_ value: CGFloat) -> CGFloat { max(2, (value * scale / 2).rounded() * 2) }
+        return CGSize(width: even(pixels.width), height: even(pixels.height))
+    }
+
+    /// Where a picture goes on a screen, both in pixels, with the origin at a corner.
+    nonisolated static func stillPlacement(image: CGSize, screen: CGSize, scaling: Scaling) -> CGRect {
+        let across = screen.width / image.width, up = screen.height / image.height
+        let (x, y): (CGFloat, CGFloat) = switch scaling {
+        case .fill: (max(across, up), max(across, up))
+        case .fit: (min(across, up), min(across, up))
+        case .stretch: (across, up)
+        case .center: (Scaling.centerScale(image: image, screen: screen), Scaling.centerScale(image: image, screen: screen))
+        }
+        let size = CGSize(width: image.width * x, height: image.height * y)
+        return CGRect(x: (screen.width - size.width) / 2, y: (screen.height - size.height) / 2, width: size.width, height: size.height)
+    }
+
+    /// The picture on black, as a 10-bit BT.709 frame.
+    private nonisolated static func stillFrame(_ picture: URL, scaling: Scaling, pixels: CGSize) throws -> CVPixelBuffer {
+        guard let image = CIImage(contentsOf: picture, options: [.applyOrientationProperty: true]),
+              !image.extent.isEmpty, !image.extent.isInfinite, pixels.width > 0, pixels.height > 0
+        else { throw Failure(message: "The lock screen picture can't be read.") }
+        let size = stillSize(for: pixels)
+        // Placed on the real screen first: Center depends on its true size.
+        let place = stillPlacement(image: image.extent.size, screen: pixels, scaling: scaling)
+        let canvas = CGRect(origin: .zero, size: size)
+        let toFrame = CGAffineTransform(translationX: -image.extent.minX, y: -image.extent.minY)
+            .concatenating(CGAffineTransform(scaleX: place.width / image.extent.width, y: place.height / image.extent.height))
+            .concatenating(CGAffineTransform(translationX: place.minX, y: place.minY))
+            .concatenating(CGAffineTransform(scaleX: size.width / pixels.width, y: size.height / pixels.height))
+        let composed = image.transformed(by: toFrame, highQualityDownsample: true)
+            .composited(over: CIImage(color: .black).cropped(to: canvas))
+            .cropped(to: canvas)
+
+        var created: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()] as CFDictionary
+        guard CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                                  attributes, &created) == kCVReturnSuccess,
+              let buffer = created, let colorSpace = CGColorSpace(name: CGColorSpace.coreMedia709)
+        else { throw Failure(message: "The lock screen picture can't be prepared.") }
+        for (key, value) in [
+            (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2),
+            (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2),
+            (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+        ] {
+            CVBufferSetAttachment(buffer, key, value, .shouldPropagate)
+        }
+        // coreMedia709 has the curve video players use for BT.709; itur_709
+        // comes out too bright.
+        CIContext(options: [.cacheIntermediates: false]).render(composed, to: buffer, bounds: canvas, colorSpace: colorSpace)
+        return buffer
+    }
+
     /// A hardware HEVC Main 10 session with a base layer at half `rate`.
-    private nonisolated static func makeAerialSession(width: Int, height: Int, rate: Double) throws -> VTCompressionSession {
+    /// `bitRate` is worked out from the size unless given.
+    private nonisolated static func makeAerialSession(width: Int, height: Int, rate: Double, bitRate: Double? = nil,
+                                                      keyFrameInterval: Double = 1) throws -> VTCompressionSession {
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_HEVC,
@@ -84,7 +161,7 @@ extension VideoEncoder {
             throw Failure(message: "The lock screen video can't be encoded (\(status)).")
         }
         // About 0.07 bits per pixel per frame: 1080p24 ≈ 3.5 Mbps, 4K30 ≈ 17 Mbps.
-        let bitRate = min(25_000_000, max(4_000_000, Double(width * height) * rate * 0.07))
+        let bitRate = bitRate ?? min(25_000_000, max(4_000_000, Double(width * height) * rate * 0.07))
         let properties: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel),
             (kVTCompressionPropertyKey_RealTime, kCFBooleanFalse),
@@ -92,7 +169,7 @@ extension VideoEncoder {
             (kVTCompressionPropertyKey_AverageBitRate, bitRate as CFNumber),
             (kVTCompressionPropertyKey_ExpectedFrameRate, rate as CFNumber),
             (kVTCompressionPropertyKey_BaseLayerFrameRate, (rate / 2) as CFNumber),
-            (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 1.0 as CFNumber),
+            (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, keyFrameInterval as CFNumber),
             (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2),
             (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2),
             (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
@@ -109,13 +186,46 @@ extension VideoEncoder {
     }
 }
 
-/// Moves frames from the reader through the compression session into the
+/// Where an aerial's frames come from.
+private enum AerialSource {
+    case video(AVAssetReader, AVAssetReaderOutput)
+    /// The same frame `frames` times, at `rate` frames a second.
+    case still(CVPixelBuffer, frames: Int, rate: CMTimeScale)
+
+    func start() throws {
+        guard case .video(let reader, _) = self else { return }
+        guard reader.startReading() else {
+            throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.")
+        }
+    }
+
+    /// The next frame, or nil at the end. `index` counts the calls.
+    func next(_ index: Int) throws -> (pixels: CVPixelBuffer, time: CMTime, duration: CMTime)? {
+        switch self {
+        case .still(let pixels, let frames, let rate):
+            guard index < frames else { return nil }
+            return (pixels, CMTime(value: CMTimeValue(index), timescale: rate), CMTime(value: 1, timescale: rate))
+        case .video(let reader, let output):
+            while let sample = output.copyNextSampleBuffer() {
+                guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+                return (pixels, sample.presentationTimeStamp, sample.duration)
+            }
+            if reader.status == .failed { throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.") }
+            return nil
+        }
+    }
+
+    func cancel() {
+        if case .video(let reader, _) = self { reader.cancelReading() }
+    }
+}
+
+/// Moves frames from the source through the compression session into the
 /// writer on a background queue. The session hands back compressed samples on
 /// its own thread; they wait in `pending` and are appended on `queue`, so the
 /// writer is only touched there.
 private final class AerialPump: @unchecked Sendable {
-    private let reader: AVAssetReader
-    private let output: AVAssetReaderOutput
+    private let source: AerialSource
     private let session: VTCompressionSession
     private let writer: AVAssetWriter
     private let duration: CMTime
@@ -127,9 +237,8 @@ private final class AerialPump: @unchecked Sendable {
     private var encodeError: OSStatus = noErr
     private let lock = NSLock()
 
-    init(reader: AVAssetReader, output: AVAssetReaderOutput, session: VTCompressionSession, writer: AVAssetWriter, duration: CMTime) {
-        self.reader = reader
-        self.output = output
+    init(source: AerialSource, session: VTCompressionSession, writer: AVAssetWriter, duration: CMTime) {
+        self.source = source
         self.session = session
         self.writer = writer
         self.duration = duration
@@ -154,17 +263,13 @@ private final class AerialPump: @unchecked Sendable {
     }
 
     private func copy(progress: @escaping @Sendable (Double) -> Void) throws {
-        guard reader.startReading() else {
-            throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.")
-        }
+        try source.start()
         var lastReported = -1.0
         var frames = 0
-        while let sample = output.copyNextSampleBuffer() {
+        while let (pixels, time, length) = try source.next(frames) {
             if cancelled.withLock({ $0 }) { throw CancellationError() }
-            guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
-            let time = sample.presentationTimeStamp
             let status = VTCompressionSessionEncodeFrame(
-                session, imageBuffer: pixels, presentationTimeStamp: time, duration: sample.duration,
+                session, imageBuffer: pixels, presentationTimeStamp: time, duration: length,
                 frameProperties: nil, infoFlagsOut: nil
             ) { status, _, compressed in
                 self.lock.withLock {
@@ -180,7 +285,6 @@ private final class AerialPump: @unchecked Sendable {
                 progress(done * 0.99)
             }
         }
-        if reader.status == .failed { throw reader.error ?? VideoEncoder.Failure(message: "The video can't be read.") }
         guard frames > 0 else { throw VideoEncoder.Failure(message: "The video has no frames.") }
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         try drain(waitBelow: 1)
@@ -243,7 +347,7 @@ private final class AerialPump: @unchecked Sendable {
 
     private func abandon() {
         VTCompressionSessionInvalidate(session)
-        reader.cancelReading()
+        source.cancel()
         if writer.status == .writing { writer.cancelWriting() }
         try? FileManager.default.removeItem(at: writer.outputURL)
     }

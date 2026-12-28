@@ -41,7 +41,18 @@ nonisolated enum AerialCatalog {
     /// The asset ID for a stored video shown at a scaling: the same inputs
     /// always give the same ID, so registering again changes nothing.
     static func assetID(for video: VideoFile, scaling: Scaling) -> String {
-        var bytes = Array(SHA256.hash(data: Data("mosaic-aerial|\(video.fileName)|\(scaling.rawValue)".utf8)).prefix(16))
+        nameBasedID("mosaic-aerial|\(video.fileName)|\(scaling.rawValue)")
+    }
+
+    /// The asset ID of a screen's still lock picture. It belongs to the
+    /// screen, not the picture: a new picture replaces the file, so macOS's
+    /// settings stay as they are and WallpaperAgent needn't restart.
+    static func stillID(for displayID: String) -> String {
+        nameBasedID("mosaic-still|\(displayID)")
+    }
+
+    private static func nameBasedID(_ name: String) -> String {
+        var bytes = Array(SHA256.hash(data: Data(name.utf8)).prefix(16))
         bytes[6] = (bytes[6] & 0x0F) | 0x50 // version 5 (name-based)
         bytes[8] = (bytes[8] & 0x3F) | 0x80 // RFC 4122 variant
         return UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -92,8 +103,7 @@ nonisolated enum AerialCatalog {
         guard isOwn || needsOwnOverride(current: current, fileExists: exists) else { return false }
         if isOwn, exists { return false }
         try fileManager.createDirectory(at: ownCatalogURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let source = fileManager.fileExists(atPath: manifestURL.path) ? manifestURL : bundledCatalogURL
-        let catalog = try load(source)
+        let catalog = try load(sourceCatalog(bundled: bundledCatalogURL, manifest: manifestURL))
         rebuildCategory(in: catalog)
         try save(catalog, to: ownCatalogURL)
         guard let prefs = preferences else { throw Failure(message: "macOS's aerial settings can't be changed.") }
@@ -101,6 +111,14 @@ nonisolated enum AerialCatalog {
         prefs.set(ownCatalogURL.path, forKey: overridePathKey)
         prefs.synchronize()
         return true
+    }
+
+    /// The catalog Mosaic's own starts from: the one in the extension, which
+    /// is what macOS reads with no override. The manifest can be older and name
+    /// other files, and then macOS downloads every aerial in use again
+    /// (600 MB for Golden Gate, seen on macOS 27.3).
+    static func sourceCatalog(bundled: URL, manifest: URL) -> URL {
+        FileManager.default.fileExists(atPath: bundled.path) ? bundled : manifest
     }
 
     /// Takes Mosaic's override away, so macOS manages its catalog again.
@@ -128,11 +146,17 @@ nonisolated enum AerialCatalog {
 
     /// Puts `video` (the lock screen copy) in place as asset `id` and lists
     /// it in every catalog. A catalog that already lists it is left alone.
+    /// With `replacing`, a video already in place is swapped for this one,
+    /// which is moved, not copied.
     /// Returns true when the override had to be set again, as for `claimOverride`.
     @discardableResult
-    static func register(_ id: String, video: URL, still: URL, scaling: Scaling) throws -> Bool {
+    static func register(_ id: String, video: URL, still: URL, scaling: Scaling, replacing: Bool = false) throws -> Bool {
         try catalogLock.withLock {
             let claimed = try claimOverrideLocked()
+            if replacing, FileManager.default.fileExists(atPath: videoURL(id).path) {
+                _ = try FileManager.default.replaceItemAt(videoURL(id), withItemAt: video)
+                try? FileManager.default.removeItem(at: thumbnailURL(id))
+            }
             try registerLocked(id, video: video, still: still, scaling: scaling)
             return claimed
         }

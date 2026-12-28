@@ -6,6 +6,12 @@ import Foundation
 /// On the desktop an aerial is a still frame; Mosaic's own window covers it
 /// with the desktop picture or video.
 ///
+/// A screen whose lock screen shows a picture needs an aerial as well, for
+/// when the Mac locks after sitting idle: the lock screen then shows the
+/// screen saver, and macOS can't show a picture as one (it plays Golden Gate).
+/// So the picture becomes a still aerial, as the screen saver only; the
+/// wallpaper stays a picture.
+///
 /// Changing a screen's system wallpaper to or from an aerial means rewriting
 /// macOS's settings file and restarting WallpaperAgent, which flashes every
 /// screen, so `update` only does that when something actually changed, and
@@ -19,12 +25,27 @@ final class LockScreenVideos {
         let scaling: Scaling
     }
 
+    /// A picture a screen's lock screen should show.
+    struct Still: Equatable {
+        let picture: URL
+        let scaling: Scaling
+        /// The screen's size in pixels.
+        let pixels: CGSize
+
+        /// Names what the still aerial shows, to tell whether it's up to date.
+        var key: String { "\(picture.lastPathComponent)|\(scaling.rawValue)|\(Int(pixels.width))x\(Int(pixels.height))" }
+    }
+
     /// Screens whose system wallpaper is one of Mosaic's aerials, by display
     /// ID, with the asset each shows.
     private(set) var active: [String: String] = [:]
     /// Assets whose lock copy and catalog entry are known to be in place.
     private var registered: Set<String> = []
     private var preparing: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    /// The still aerial being made for each screen.
+    private var preparingStills: [String: Still] = [:]
+    /// Each screen's lock picture at the last update.
+    private var lastStills: [String: Still] = [:]
     /// Assets that couldn't be made, so they aren't retried on every change.
     private var failed: Set<String> = [] {
         didSet { if failed != oldValue { onFailedChange(failed) } }
@@ -95,21 +116,26 @@ final class LockScreenVideos {
     /// Brings macOS's wallpaper settings in line with `wanted` for the
     /// connected screens. `picture` is what a screen's system wallpaper goes
     /// back to when it stops playing a video, or nil to put back what it had
-    /// before, or `fallbackPicture` if that's unknown. `lockPicture` is what
-    /// a screen without a video shows when locked.
-    func update(wanted: [String: Wanted], connected: Set<String>, picture: (String) -> URL?, fallbackPicture: URL?, lockPicture: (String) -> URL?) {
+    /// before, or `fallbackPicture` if that's unknown. `lockStills` is what
+    /// each screen without a video shows when locked.
+    func update(wanted: [String: Wanted], connected: Set<String>, picture: (String) -> URL?, fallbackPicture: URL?, lockStills: [String: Still]) {
         for display in connected where lastWanted[display] != .some(wanted[display]?.assetID) {
             lastWanted[display] = .some(wanted[display]?.assetID)
             written = written.filter { !$0.hasPrefix("\(display)|") }
             // Choosing a video again is a reason to try again.
             if let asset = wanted[display]?.assetID { failed.remove(asset) }
         }
+        // Choosing a picture again is a reason to try again too.
+        for (display, still) in lockStills where lastStills[display] != still {
+            failed.remove(AerialCatalog.stillID(for: display))
+        }
+        lastStills = lockStills
         // Nothing to start, stop or put back: skip reading macOS's settings, which
         // would otherwise happen on every Space switch. Launch and wake still
         // look (needsCleanUp), for anything changed behind Mosaic's back.
-        if wanted.isEmpty, active.isEmpty, preparing.isEmpty, !needsCleanUp, Self.savedScreenSavers.isEmpty { return }
+        if wanted.isEmpty, lockStills.isEmpty, active.isEmpty, preparing.isEmpty, !needsCleanUp, Self.savedScreenSavers.isEmpty { return }
         // An encode for a video no screen wants any more (replaced, cleared, screen gone) is stopped.
-        let wantedAssets = Set(wanted.values.map(\.assetID))
+        let wantedAssets = Set(wanted.values.map(\.assetID)).union(lockStills.keys.map(AerialCatalog.stillID))
         for (asset, entry) in preparing where !wantedAssets.contains(asset) {
             entry.task.cancel()
             preparing[asset] = nil
@@ -118,6 +144,7 @@ final class LockScreenVideos {
         // else (the agent, System Settings, a restore) may have changed it.
         let current = SystemWallpaperStore.load()
         let known = Set(active.values).union(registered).union(wanted.values.map(\.assetID)).union(preparing.keys)
+            .union(connected.union(Self.stillKeys.keys).map(AerialCatalog.stillID))
         if let current {
             for display in connected {
                 active[display] = SystemWallpaperStore.aerialAsset(on: display, in: current).flatMap { known.contains($0) ? $0 : nil }
@@ -134,46 +161,58 @@ final class LockScreenVideos {
             let saverShows = current.map { SystemWallpaperStore.screenSaverShows(item.assetID, on: display, in: $0) } ?? true
             if active[display] != item.assetID || !saverShows { toSet[display] = item.assetID }
         }
-        // A screen waiting for a new video keeps the old one until it's ready.
-        let toClear = active.keys.filter { connected.contains($0) && wanted[$0] == nil }
-        // While any screen plays a video, the others show their lock picture
-        // on an idle lock, not whatever screen saver they had. Otherwise
-        // Mosaic leaves the screen savers to macOS.
+        // Screens that need a still aerial. One whose screen saver somebody
+        // chose keeps it, except while another screen plays a video: then
+        // every screen shows what the menu says.
+        let mine = known.union(catalogAssets)
+        let anySaver = !wanted.isEmpty
         var saved = Self.savedScreenSavers
-        var saverPictures: [String: URL] = [:]
-        if !wanted.isEmpty {
-            for display in connected where wanted[display] == nil { saverPictures[display] = lockPicture(display) }
+        let stills = lockStills.filter { display, _ in
+            guard wanted[display] == nil, !failed.contains(AerialCatalog.stillID(for: display)) else { return false }
+            // A chosen screen saver that a video took the place of goes back first.
+            if !anySaver, SystemWallpaperStore.hasChosenScreenSaver(saved[display]) { return false }
+            return current.map { SystemWallpaperStore.takesStill(on: display, in: $0, any: anySaver, mine: mine) } ?? false
         }
-        let toSetSaver = saverPictures.filter { display, image in
-            current.map { !SystemWallpaperStore.screenSaverShows(image: image, on: display, in: $0) } ?? false
+        for (display, still) in stills where !isReady(still, for: display) { prepare(still, for: display) }
+        // A screen waiting for a new video, or a still, keeps the old one
+        // until it's ready.
+        let toClear = active.keys.filter { display in
+            connected.contains(display) && wanted[display] == nil && (stills[display].map { isReady($0, for: display) } ?? true)
         }
+        // Only the first time, and for a new Space: a new picture just
+        // replaces the still aerial's file.
+        let toSetStill = stills.filter { display, still in
+            guard isReady(still, for: display), let current else { return false }
+            return !SystemWallpaperStore.showsStill(AerialCatalog.stillID(for: display), on: display, in: current, any: anySaver, mine: mine)
+        }.keys
         // Screens whose wallpaper was changed elsewhere while the screen saver
         // still shows Mosaic's video or picture: only the screen saver goes
         // back. One with nothing saved may still name a Mosaic video.
-        let mine = known.union(catalogAssets)
         let toRestoreSaver = connected.filter { display in
-            guard wanted[display] == nil, active[display] == nil, saverPictures[display] == nil else { return false }
+            guard wanted[display] == nil, active[display] == nil, stills[display] == nil else { return false }
             return saved[display] != nil || (current.map { SystemWallpaperStore.screenSaverShowsAny(of: mine, on: display, in: $0) } ?? false)
         }
         // With the entry count, so a new Space is a reason to write again.
         let attempts = toSet.map { item in
             "\(item.key)|\(item.value)|\(current.map { SystemWallpaperStore.entryCount(on: item.key, in: $0) } ?? 0)"
         } + toClear.map { "\($0)|image" } + toRestoreSaver.map { "\($0)|saver" }
-            + toSetSaver.map { "\($0.key)|saver|\($0.value.lastPathComponent)" }
+            + toSetStill.map { display in
+                "\(display)|saver|still|\(current.map { SystemWallpaperStore.entryCount(on: display, in: $0) } ?? 0)"
+            }
         let fresh = attempts.filter { !written.contains($0) }
         guard !fresh.isEmpty, let store = current else {
-            if needsCleanUp { cleanUp(wanted: wanted) }
+            if needsCleanUp { cleanUp(wanted: wanted, stills: stills, connected: connected) }
             return
         }
         // A screen saver can go back to an earlier picture, or be set again
         // after being restored, so only its latest write counts.
-        let saverDisplays = toRestoreSaver.union(toSetSaver.keys)
+        let saverDisplays = toRestoreSaver.union(toSetStill)
         written = written.filter { key in !saverDisplays.contains { key.hasPrefix("\($0)|saver") } }
         written.formUnion(attempts)
         let ours = known.union(AerialCatalog.ourAssetIDs())
         var changed: [String: String?] = [:]
         var restoredSavers: [String] = []
-        var picturedSavers: [String] = []
+        var stillSavers: [String] = []
         var savedWallpapers = Self.savedWallpapers
         for (display, asset) in toSet {
             let before = SystemWallpaperStore.screenSavers(on: display, in: store, ignoring: ours, picturesIn: imagesDirectory)
@@ -195,7 +234,7 @@ final class LockScreenVideos {
             }
             if wentBack {
                 savedWallpapers[display] = nil
-                if saverPictures[display] == nil {
+                if stills[display] == nil {
                     SystemWallpaperStore.restoreScreenSavers(saved[display], replacing: ours, picturesIn: imagesDirectory, on: display, in: store)
                     saved[display] = nil
                 }
@@ -208,13 +247,13 @@ final class LockScreenVideos {
             }
             saved[display] = nil
         }
-        for (display, image) in toSetSaver {
-            let before = SystemWallpaperStore.screenSavers(on: display, in: store, ignoring: ours, picturesIn: imagesDirectory)
-            guard SystemWallpaperStore.setScreenSaver(image: image, on: display, in: store) else { continue }
+        for display in toSetStill {
+            let before = SystemWallpaperStore.screenSavers(on: display, in: store, ignoring: ours, picturesIn: imagesDirectory, stillAny: anySaver)
+            guard SystemWallpaperStore.setStill(AerialCatalog.stillID(for: display), on: display, in: store, any: anySaver, mine: ours) else { continue }
             saved[display] = SystemWallpaperStore.mergeSaved(saved[display], before)
-            picturedSavers.append(display)
+            stillSavers.append(display)
         }
-        guard !changed.isEmpty || !restoredSavers.isEmpty || !picturedSavers.isEmpty, SystemWallpaperStore.write(store) else { return }
+        guard !changed.isEmpty || !restoredSavers.isEmpty || !stillSavers.isEmpty, SystemWallpaperStore.write(store) else { return }
         // Only once the settings are written: if the write fails, the saved
         // choices must stay, or the originals could never be put back.
         Self.savedScreenSavers = saved
@@ -222,9 +261,9 @@ final class LockScreenVideos {
         for (display, asset) in changed { active[display] = asset }
         let summary = (changed.map { "\($0.key.prefix(8)) → \($0.value.map { String($0.prefix(8)) } ?? "picture")" }
             + restoredSavers.map { "\($0.prefix(8)) → screen saver back" }
-            + picturedSavers.map { "\($0.prefix(8)) → screen saver shows its picture" }).sorted().joined(separator: ", ")
+            + stillSavers.map { "\($0.prefix(8)) → screen saver shows its lock picture" }).sorted().joined(separator: ", ")
         Log.engine.info("Lock screen videos: \(summary, privacy: .public); restarted WallpaperAgent")
-        cleanUp(wanted: wanted)
+        cleanUp(wanted: wanted, stills: stills, connected: connected)
         DispatchQueue.main.async { [weak self] in self?.onChange() }
     }
 
@@ -245,11 +284,26 @@ final class LockScreenVideos {
         set { UserDefaults.standard.set(newValue, forKey: savedWallpapersKey) }
     }
 
+    /// What each screen's still aerial shows (`Still.key`), kept across
+    /// launches so it's only made again when that changes.
+    private static let stillKeysKey = "lockStills"
+    private static var stillKeys: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: stillKeysKey) as? [String: String] ?? [:] }
+        set { if newValue != stillKeys { UserDefaults.standard.set(newValue, forKey: stillKeysKey) } }
+    }
+
+    private func isReady(_ still: Still, for display: String) -> Bool {
+        registered.contains(AerialCatalog.stillID(for: display)) && Self.stillKeys[display] == still.key
+    }
+
     /// Removes Mosaic's aerials that no screen shows or waits for, and mends
     /// a catalog an earlier version left unreadable.
-    private func cleanUp(wanted: [String: Wanted]) {
+    private func cleanUp(wanted: [String: Wanted], stills: [String: Still], connected: Set<String>) {
         needsCleanUp = false
+        // A screen that isn't connected keeps its still: its settings name it.
+        Self.stillKeys = Self.stillKeys.filter { stills[$0.key] != nil || !connected.contains($0.key) }
         let keep = Set(active.values).union(wanted.values.map(\.assetID)).union(preparing.keys)
+            .union(Self.stillKeys.keys.map(AerialCatalog.stillID))
         registered.formIntersection(keep)
         Task.detached(priority: .utility) {
             do {
@@ -301,6 +355,61 @@ final class LockScreenVideos {
                 self?.onFailure("The lock screen video couldn't be made: \(error.localizedDescription)")
             }
             if self?.preparing[asset]?.id == id { self?.preparing[asset] = nil }
+            self?.needsCleanUp = true
+            self?.onChange()
+        }
+        preparing[asset] = (id, task)
+    }
+
+    /// Makes a screen's still aerial if needed and lists it in the catalog,
+    /// in the background, then updates again. A newer picture takes over from
+    /// one still being made.
+    private func prepare(_ still: Still, for display: String) {
+        let asset = AerialCatalog.stillID(for: display)
+        if preparing[asset] != nil {
+            guard preparingStills[display] != still else { return }
+            preparing[asset]?.task.cancel()
+        }
+        preparingStills[display] = still
+        let isNamed = Self.stillKeys[display] != nil
+        let upToDate = Self.stillKeys[display] == still.key
+        // Unknown until this one is in place, even if it's cancelled halfway.
+        if isNamed, !upToDate { Self.stillKeys[display] = "" }
+        let id = UUID()
+        let task = Task { [weak self] in
+            do {
+                let work = Task.detached(priority: .utility) { () -> Bool in
+                    let claimed = try AerialCatalog.claimOverride()
+                    if upToDate, AerialCatalog.isRegistered(asset) { return claimed }
+                    let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("Mosaic-still-\(UUID().uuidString).mov")
+                    defer { try? FileManager.default.removeItem(at: temporary) }
+                    try await VideoEncoder.encodeStill(still.picture, scaling: still.scaling, pixels: still.pixels, to: temporary)
+                    try Task.checkCancellation()
+                    // The scaling is in the frames already.
+                    return try AerialCatalog.register(asset, video: temporary, still: still.picture, scaling: .fill, replacing: true) || claimed
+                }
+                let claimed = try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+                guard let self, self.preparing[asset]?.id == id else { return }
+                // A screen that already names it needs the agent to read the
+                // catalog again; one about to get it restarts the agent anyway.
+                if claimed, isNamed {
+                    Log.engine.info("Set Mosaic's aerial list; restarting WallpaperAgent")
+                    SystemWallpaperStore.restartAgent()
+                }
+                Self.stillKeys[display] = still.key
+                self.registered.insert(asset)
+                Log.engine.info("Lock picture for \(display.prefix(8), privacy: .public) is ready")
+            } catch {
+                // Cancelled: a newer picture took over, or none is wanted.
+                guard let self, self.preparing[asset]?.id == id else { return }
+                if !(error is CancellationError) {
+                    self.failed.insert(asset)
+                    Log.engine.error("Could not make the lock picture for \(display.prefix(8), privacy: .public): \(String(describing: error), privacy: .public)")
+                    self.onFailure("The lock screen picture couldn't be prepared: \(error.localizedDescription)")
+                }
+            }
+            self?.preparing[asset] = nil
+            self?.preparingStills[display] = nil
             self?.needsCleanUp = true
             self?.onChange()
         }

@@ -131,35 +131,98 @@ struct LockVideoSettingsTests {
         #expect(Self.idleAsset(store, space: "S1") == nil)
     }
 
-    /// A screen with no video shows its picture on an idle lock while another
-    /// screen plays one, and its screen saver comes back afterwards.
-    @Test func otherScreensScreenSaverShowsItsPictureAndComesBack() throws {
+    private static func entry(_ store: NSDictionary, space: String? = nil, on display: String = screen) throws -> NSMutableDictionary {
+        let displays = space.map { ((store["Spaces"] as? NSDictionary)?[$0] as? NSDictionary)?["Displays"] as? NSDictionary }
+            ?? (store["Displays"] as? NSDictionary)
+        return try #require(displays?[display] as? NSMutableDictionary)
+    }
+
+    private static func aerialSaver(_ asset: String) throws -> NSDictionary {
+        let store = settings()
+        #expect(SystemWallpaperStore.setAerial(asset, on: screen, in: store))
+        return try #require(try entry(store)["Idle"] as? NSDictionary)
+    }
+
+    /// macOS can't show a picture as a screen saver, so a still aerial takes
+    /// its place. The wallpaper stays, and everything goes back afterwards.
+    @Test func stillTakesThePlaceOfAPictureAndGoesBack() throws {
         let store = Self.settings()
-        let pictures = URL(fileURLWithPath: "/Mosaic/Images")
-        let image = pictures.appendingPathComponent("two words.jpeg")
-        let top = try #require((store["Displays"] as? NSDictionary)?[Self.screen] as? NSMutableDictionary)
-        top["Idle"] = (Self.imageEntry("/saver.jpeg")["Desktop"] as? NSDictionary)
-        #expect(!SystemWallpaperStore.screenSaverShows(image: image, on: Self.screen, in: store))
+        let original = try #require(store.mutableCopy() as? NSDictionary)
+        let untouched = try PropertyListSerialization.data(fromPropertyList: original, format: .xml, options: 0)
+        try Self.entry(store)["Idle"] = Self.imageEntry("/saver.jpeg")["Desktop"]
+        #expect(SystemWallpaperStore.takesStill(on: Self.screen, in: store, any: false, mine: []))
+        #expect(!SystemWallpaperStore.showsStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
 
-        let saved = SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: [], picturesIn: pictures)
-        #expect(SystemWallpaperStore.setScreenSaver(image: image, on: Self.screen, in: store))
-        #expect(SystemWallpaperStore.screenSaverShows(image: image, on: Self.screen, in: store))
-        #expect(Self.idleAsset(store, space: "S1") == image.absoluteString)
-        // Only the screen saver changes, and only on this screen.
-        #expect(SystemWallpaperStore.screenSaverShows(image: image, on: Self.other, in: store) == false)
-        let choice = try #require((((top["Desktop"] as? NSDictionary)?["Content"] as? NSDictionary)?["Choices"] as? [NSDictionary])?.first)
-        let data = try #require(choice["Configuration"] as? Data)
-        let configuration = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary)
-        #expect((configuration["url"] as? NSDictionary)?["relative"] as? String == "file:///a.jpeg")
+        let wallpaper = try #require(try Self.entry(store, space: "S2")["Linked"] as? NSDictionary)
+        let saved = SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: ["STILL"], stillAny: false)
+        #expect(!SystemWallpaperStore.hasChosenScreenSaver(saved))
+        #expect(SystemWallpaperStore.setStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
+        #expect(SystemWallpaperStore.showsStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
+        for space in [nil, "S1", "S2"] { #expect(Self.idleAsset(store, space: space) == "STILL") }
+        // The linked entry is split; its wallpaper is the same picture.
+        let split = try Self.entry(store, space: "S2")
+        #expect(split["Type"] as? String == "individual")
+        #expect(split["Linked"] == nil)
+        #expect(split["Desktop"] as? NSDictionary == wallpaper)
+        // It's only the screen saver, not a lock video.
+        #expect(SystemWallpaperStore.aerialAsset(on: Self.screen, in: store) == nil)
+        #expect(try Self.entry(store, on: Self.other)["Idle"] == nil)
 
-        // Mosaic's own picture is never what gets saved.
-        let again = try #require(SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: [], picturesIn: pictures))
-        let choices = try #require(try PropertyListSerialization.propertyList(from: again, format: nil) as? NSDictionary)
-        #expect(choices.count == 0)
-
-        #expect(SystemWallpaperStore.restoreScreenSavers(saved, replacing: [], picturesIn: pictures, on: Self.screen, in: store))
+        // Mosaic's own still is never what gets saved.
+        let again = SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: ["STILL"], stillAny: false)
+        let merged = SystemWallpaperStore.mergeSaved(saved, again)
+        #expect(SystemWallpaperStore.restoreScreenSavers(merged, replacing: ["STILL"], on: Self.screen, in: store))
         #expect(Self.idleAsset(store, space: nil) == "file:///saver.jpeg")
-        #expect(Self.idleAsset(store, space: "S1") == nil)
+        try Self.entry(store)["Idle"] = nil
+        try Self.entry(store, space: "S1")["Type"] = nil
+        #expect(try PropertyListSerialization.data(fromPropertyList: store, format: .xml, options: 0) == untouched)
+    }
+
+    /// A Space made while the still was on was split too, with nothing saved.
+    @Test func newSpaceIsLinkedAgainLikeTheTopLevel() throws {
+        let store = Self.settings()
+        let top = try Self.entry(store)
+        top["Linked"] = top["Desktop"]
+        top["Desktop"] = nil
+        top["Type"] = "linked"
+        let saved = SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: ["STILL"], stillAny: false)
+        #expect(SystemWallpaperStore.setStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
+        let spaces = try #require(store["Spaces"] as? NSMutableDictionary)
+        spaces["S3"] = NSMutableDictionary(dictionary: ["Displays": NSMutableDictionary(dictionary: [Self.screen: top.mutableCopy()])])
+        #expect(SystemWallpaperStore.showsStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
+        #expect(SystemWallpaperStore.restoreScreenSavers(saved, replacing: ["STILL"], on: Self.screen, in: store))
+        for space in [nil, "S2", "S3"] {
+            #expect(try Self.entry(store, space: space)["Type"] as? String == "linked")
+            #expect(try Self.entry(store, space: space)["Idle"] == nil)
+        }
+    }
+
+    /// A screen saver somebody chose stays, except while a video plays on
+    /// another screen, and then it comes back.
+    @Test func chosenScreenSaverIsKept() throws {
+        let store = Self.settings()
+        try Self.entry(store)["Idle"] = Self.aerialSaver("APPLE")
+        #expect(SystemWallpaperStore.setStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
+        #expect(Self.idleAsset(store, space: nil) == "APPLE")
+        #expect(Self.idleAsset(store, space: "S1") == "STILL")
+        #expect(SystemWallpaperStore.showsStill("STILL", on: Self.screen, in: store, any: false, mine: ["STILL"]))
+        // Leaving it alone means not saving it either.
+        let partly = SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: ["STILL"], stillAny: false)
+        #expect(!SystemWallpaperStore.hasChosenScreenSaver(partly))
+
+        #expect(!SystemWallpaperStore.showsStill("STILL", on: Self.screen, in: store, any: true, mine: ["STILL"]))
+        let saved = SystemWallpaperStore.screenSavers(on: Self.screen, in: store, ignoring: ["STILL"], stillAny: true)
+        #expect(SystemWallpaperStore.hasChosenScreenSaver(saved))
+        #expect(SystemWallpaperStore.setStill("STILL", on: Self.screen, in: store, any: true, mine: ["STILL"]))
+        #expect(Self.idleAsset(store, space: nil) == "STILL")
+        #expect(SystemWallpaperStore.restoreScreenSavers(saved, replacing: ["STILL"], on: Self.screen, in: store))
+        #expect(Self.idleAsset(store, space: nil) == "APPLE")
+    }
+
+    @Test func stillIDsBelongToScreens() {
+        #expect(UUID(uuidString: AerialCatalog.stillID(for: Self.screen)) != nil)
+        #expect(AerialCatalog.stillID(for: Self.screen) == AerialCatalog.stillID(for: Self.screen))
+        #expect(AerialCatalog.stillID(for: Self.screen) != AerialCatalog.stillID(for: Self.other))
     }
 
     /// The LG's case: a Mosaic video left in a screen saver with nothing saved.
@@ -211,6 +274,14 @@ struct LockVideoSettingsTests {
         // Left behind by an app that was removed.
         #expect(AerialCatalog.needsOwnOverride(current: foreign, fileExists: false))
         #expect(!AerialCatalog.needsOwnOverride(current: own, fileExists: true))
+    }
+
+    /// Starting from an older list makes macOS download its aerials again.
+    @Test func ownCatalogStartsFromTheOneMacOSUses() {
+        let exists = URL(fileURLWithPath: "/usr/bin/true"), missing = URL(fileURLWithPath: "/no/such/entries.json")
+        #expect(AerialCatalog.sourceCatalog(bundled: exists, manifest: missing) == exists)
+        #expect(AerialCatalog.sourceCatalog(bundled: exists, manifest: URL(fileURLWithPath: "/usr/bin/false")) == exists)
+        #expect(AerialCatalog.sourceCatalog(bundled: missing, manifest: exists) == exists)
     }
 
     @Test func unknownScreenIsLeftAlone() {

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import CoreImage
 import Foundation
 import Testing
 @testable import Mosaic
@@ -353,5 +354,82 @@ struct VideoStoreTests {
         #expect(store.wallpapers(for: display).desktop == "a.png")
         #expect(store.lastError == nil)
         #expect(sandbox.imageFiles == ["a.png"])
+    }
+}
+
+struct StillAerialTests {
+    @Test func placesThePictureLikeItsScaling() {
+        let image = CGSize(width: 100, height: 100), screen = CGSize(width: 400, height: 200)
+        func place(_ scaling: Scaling) -> CGRect { VideoEncoder.stillPlacement(image: image, screen: screen, scaling: scaling) }
+        #expect(place(.fill) == CGRect(x: 0, y: -100, width: 400, height: 400))
+        #expect(place(.fit) == CGRect(x: 100, y: 0, width: 200, height: 200))
+        #expect(place(.stretch) == CGRect(x: 0, y: 0, width: 400, height: 200))
+        #expect(place(.center) == CGRect(x: 150, y: 50, width: 100, height: 100))
+    }
+
+    @Test func sizeIsEvenAndLimited() {
+        #expect(VideoEncoder.stillSize(for: CGSize(width: 3024, height: 1964)) == CGSize(width: 3024, height: 1964))
+        #expect(VideoEncoder.stillSize(for: CGSize(width: 5120, height: 2880)) == CGSize(width: 3840, height: 2160))
+        #expect(VideoEncoder.stillSize(for: CGSize(width: 1511, height: 981)) == CGSize(width: 1512, height: 982))
+    }
+
+    /// A red picture fitted on a wider screen: black bars, right colors from
+    /// the first frame to the last, in the format the aerial player needs.
+    @Test func encodesAPictureThatDoesNotChange() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("MosaicStillTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let picture = dir.appendingPathComponent("red.png"), output = dir.appendingPathComponent("still.mov")
+        let sRGB = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+        let red = try #require(CGContext(data: nil, width: 400, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
+                                         space: sRGB,
+                                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+        red.setFillColor(CGColor(srgbRed: 0.8, green: 0.2, blue: 0.1, alpha: 1))
+        red.fill(CGRect(x: 0, y: 0, width: 400, height: 400))
+        let image = try #require(red.makeImage())
+        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        try #require(png).write(to: picture)
+        try await VideoEncoder.encodeStill(picture, scaling: .fit, pixels: CGSize(width: 1280, height: 720), to: output)
+
+        let asset = AVURLAsset(url: output)
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let (size, rate, formats) = try await track.load(.naturalSize, .nominalFrameRate, .formatDescriptions)
+        #expect(size == CGSize(width: 1280, height: 720))
+        #expect(abs(rate - 24) < 0.1)
+        #expect(formats.first.map(CMFormatDescriptionGetMediaSubType) == kCMVideoCodecType_HEVC)
+        #expect(abs(try await asset.load(.duration).seconds - 10) < 0.1)
+
+        // Decoded frames, read through Core Image: AVAssetImageGenerator's
+        // images don't convert back to the exact color.
+        let reader = try AVAssetReader(asset: asset)
+        let frames = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        ])
+        reader.add(frames)
+        #expect(reader.startReading())
+        let context = CIContext()
+        var count = 0
+        while let sample = frames.copyNextSampleBuffer() {
+            guard let pixels = CMSampleBufferGetImageBuffer(sample) else { continue }
+            func color(x: Int, y: Int) -> [Float] {
+                var out = [Float](repeating: 0, count: 4)
+                context.render(CIImage(cvPixelBuffer: pixels), toBitmap: &out, rowBytes: 16,
+                               bounds: CGRect(x: x, y: y, width: 1, height: 1), format: .RGBAf, colorSpace: sRGB)
+                return out
+            }
+            let middle = color(x: 640, y: 360), bar = color(x: 100, y: 360)
+            #expect(zip(middle, [0.8, 0.2, 0.1] as [Float]).allSatisfy { abs($0 - $1) < 0.02 }, "frame \(count): \(middle)")
+            #expect(bar.prefix(3).allSatisfy { $0 < 0.02 }, "frame \(count): \(bar)")
+            count += 1
+        }
+        #expect(count == 240)
+    }
+
+    @Test func unreadablePictureFails() async {
+        let missing = URL(fileURLWithPath: "/no/such/picture.png")
+        await #expect(throws: (any Error).self) {
+            try await VideoEncoder.encodeStill(missing, scaling: .fill, pixels: CGSize(width: 640, height: 360),
+                                               to: FileManager.default.temporaryDirectory.appendingPathComponent("never.mov"))
+        }
     }
 }
